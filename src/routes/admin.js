@@ -19881,6 +19881,281 @@ router.post("/leave/assign", async (req, res) => {
       .json({ success: false, message: "Failed to assign leave template" });
   }
 });
+
+function computeTemplateCycleRange(template, targetYear) {
+  const y = Number(targetYear);
+  const cycle = String(template?.cycle || 'yearly').toLowerCase();
+
+  let startMonth = 0; // Jan (0-indexed)
+  let startDay = 1;
+
+  if (template?.cycleStartDate) {
+    const csd = new Date(template.cycleStartDate);
+    if (!isNaN(csd.getTime())) {
+      startMonth = csd.getMonth();
+      startDay = csd.getDate();
+    }
+  }
+
+  if (cycle === 'yearly') {
+    const start = new Date(y, startMonth, startDay);
+    const end = new Date(start.getFullYear() + 1, startMonth, startDay - 1);
+    const pad = (n) => String(n).padStart(2, '0');
+    return {
+      start: `${start.getFullYear()}-${pad(start.getMonth() + 1)}-${pad(start.getDate())}`,
+      end: `${end.getFullYear()}-${pad(end.getMonth() + 1)}-${pad(end.getDate())}`,
+      label: startMonth === 0 
+        ? `${y}` 
+        : `${y} - ${y + 1} (${start.toLocaleDateString('en-IN', { day: '2-digit', month: 'short' })} ${start.getFullYear()} - ${end.toLocaleDateString('en-IN', { day: '2-digit', month: 'short' })} ${end.getFullYear()})`
+    };
+  }
+
+  // Monthly / fallback
+  let mDay = 1;
+  if (template?.cycleStartDay) mDay = Number(template.cycleStartDay);
+  const start = new Date(y, 0, mDay);
+  const end = new Date(y + 1, 0, mDay - 1);
+  const pad = (n) => String(n).padStart(2, '0');
+  return {
+    start: `${start.getFullYear()}-${pad(start.getMonth() + 1)}-${pad(start.getDate())}`,
+    end: `${end.getFullYear()}-${pad(end.getMonth() + 1)}-${pad(end.getDate())}`,
+    label: `${y}`
+  };
+}
+
+router.get("/leave/opening-balances", async (req, res) => {
+  try {
+    const orgId = requireOrg(req, res);
+    if (!orgId) return;
+
+    let targetYear = Number(req.query?.year);
+    if (!targetYear || isNaN(targetYear)) {
+      targetYear = new Date().getFullYear();
+    }
+
+    const staffList = await User.findAll({
+      where: { orgAccountId: orgId, role: "staff" },
+      include: [{ model: StaffProfile, as: "profile" }],
+      order: [["id", "ASC"]]
+    });
+
+    if (!staffList.length) {
+      return res.json({ success: true, staff: [] });
+    }
+
+    const staffIds = staffList.map(s => s.id);
+
+    const assignments = await StaffLeaveAssignment.findAll({
+      where: {
+        userId: { [Op.in]: staffIds },
+      },
+      order: [["effectiveFrom", "DESC"], ["id", "DESC"]],
+      include: [
+        {
+          model: LeaveTemplate,
+          as: "template",
+          include: [{ model: LeaveTemplateCategory, as: "categories" }]
+        }
+      ]
+    });
+
+    const assignmentMap = new Map();
+    assignments.forEach(asg => {
+      if (!assignmentMap.has(asg.userId)) {
+        assignmentMap.set(asg.userId, asg);
+      }
+    });
+
+    const staffData = [];
+
+    for (const staff of staffList) {
+      const asg = assignmentMap.get(staff.id);
+      const template = asg?.template;
+      const categories = template?.categories || [];
+
+      if (!template || !categories.length) {
+        staffData.push({
+          userId: staff.id,
+          name: staff.profile?.name || staff.phone || `Staff #${staff.id}`,
+          phone: staff.phone || "",
+          department: staff.profile?.department || "-",
+          designation: staff.profile?.designation || "-",
+          template: null,
+          cycle: null,
+          categories: []
+        });
+        continue;
+      }
+
+      const cycleRange = computeTemplateCycleRange(template, targetYear);
+      const cycleStart = cycleRange.start;
+      const cycleEnd = cycleRange.end;
+
+      const balances = await LeaveBalance.findAll({
+        where: {
+          userId: staff.id,
+          cycleStart,
+          cycleEnd,
+        }
+      });
+      const balanceMap = new Map();
+      balances.forEach(b => {
+        balanceMap.set(String(b.categoryKey).toLowerCase(), b);
+      });
+
+      const approvedLeaves = await LeaveRequest.findAll({
+        where: {
+          userId: staff.id,
+          status: "APPROVED",
+          startDate: { [Op.gte]: cycleStart },
+          endDate: { [Op.lte]: cycleEnd }
+        }
+      });
+
+      const catList = [];
+      for (const cat of categories) {
+        const catKeyLower = String(cat.key).toLowerCase();
+        const allocated = Number(cat.leaveCount || 0);
+
+        const bal = balanceMap.get(catKeyLower);
+        const openingUsed = Number(bal ? (bal.openingUsed ?? bal.opening_used ?? 0) : 0);
+
+        const reqsForCat = approvedLeaves.filter(r => String(r.categoryKey || "").toLowerCase() === catKeyLower);
+        const systemUsed = reqsForCat.reduce((sum, r) => sum + Number(r.paidDays || r.days || 0), 0);
+
+        const totalUsed = bal ? Number(bal.used || 0) : (openingUsed + systemUsed);
+        const remaining = bal ? Number(bal.remaining || 0) : Math.max(0, allocated - totalUsed);
+
+        catList.push({
+          key: catKeyLower,
+          name: cat.name || catKeyLower.toUpperCase(),
+          allocated,
+          openingUsed,
+          systemUsed,
+          totalUsed,
+          remaining,
+          accumulation: !!(cat.accumulation ?? false),
+          maxLeavePerMonth: cat.maxLeavePerMonth != null ? Number(cat.maxLeavePerMonth) : null
+        });
+      }
+
+      staffData.push({
+        userId: staff.id,
+        name: staff.profile?.name || staff.phone || `Staff #${staff.id}`,
+        phone: staff.phone || "",
+        department: staff.profile?.department || "-",
+        designation: staff.profile?.designation || "-",
+        template: {
+          id: template.id,
+          name: template.name,
+          cycle: template.cycle,
+          cycleStartDate: template.cycleStartDate,
+        },
+        cycle: cycleRange,
+        categories: catList
+      });
+    }
+
+    return res.json({
+      success: true,
+      year: targetYear,
+      staff: staffData
+    });
+  } catch (error) {
+    console.error("GET /leave/opening-balances error:", error);
+    return res.status(500).json({ success: false, message: "Failed to fetch opening balances" });
+  }
+});
+
+router.post("/leave/opening-balances", async (req, res) => {
+  try {
+    const orgId = requireOrg(req, res);
+    if (!orgId) return;
+
+    const { year, entries } = req.body;
+    const items = Array.isArray(entries) ? entries : (req.body?.userId ? [req.body] : []);
+
+    if (!items.length) {
+      return res.status(400).json({ success: false, message: "No entries provided" });
+    }
+
+    for (const item of items) {
+      const userId = Number(item.userId);
+      const categoryKey = String(item.categoryKey || "").toLowerCase();
+      const openingUsed = Math.max(0, Number(item.openingUsed || 0));
+      let cycleStart = item.cycleStart;
+      let cycleEnd = item.cycleEnd;
+
+      if (!userId || !categoryKey) continue;
+
+      const asg = await StaffLeaveAssignment.findOne({
+        where: { userId },
+        order: [["effectiveFrom", "DESC"], ["id", "DESC"]],
+        include: [{ model: LeaveTemplate, as: "template", include: [{ model: LeaveTemplateCategory, as: "categories" }] }]
+      });
+
+      const template = asg?.template;
+      if (!cycleStart || !cycleEnd) {
+        const cycleRange = computeTemplateCycleRange(template, year || new Date().getFullYear());
+        cycleStart = cycleRange.start;
+        cycleEnd = cycleRange.end;
+      }
+
+      const catCfg = template?.categories?.find(c => String(c.key).toLowerCase() === categoryKey);
+      const allocated = Number(catCfg?.leaveCount || 0);
+
+      const approvedReqs = await LeaveRequest.findAll({
+        where: {
+          userId,
+          status: "APPROVED",
+          categoryKey,
+          startDate: { [Op.gte]: cycleStart },
+          endDate: { [Op.lte]: cycleEnd }
+        }
+      });
+      const systemUsed = approvedReqs.reduce((sum, r) => sum + Number(r.paidDays || r.days || 0), 0);
+      const totalUsed = openingUsed + systemUsed;
+      const remaining = Math.max(0, allocated - totalUsed);
+
+      const [lb, created] = await LeaveBalance.findOrCreate({
+        where: {
+          userId,
+          categoryKey,
+          cycleStart,
+          cycleEnd,
+        },
+        defaults: {
+          userId,
+          categoryKey,
+          cycleStart,
+          cycleEnd,
+          allocated,
+          carriedForward: 0,
+          openingUsed,
+          used: totalUsed,
+          encashed: 0,
+          remaining,
+          orgAccountId: orgId,
+        }
+      });
+
+      if (!created) {
+        await lb.update({
+          openingUsed,
+          used: totalUsed,
+          remaining,
+          allocated: lb.allocated || allocated,
+        });
+      }
+    }
+
+    return res.json({ success: true, message: "Opening balances saved successfully" });
+  } catch (error) {
+    console.error("POST /leave/opening-balances error:", error);
+    return res.status(500).json({ success: false, message: "Failed to save opening balances" });
+  }
+});
+
 // List all leaves for admin (filterable)
 router.get("/leaves", async (req, res) => {
   try {
@@ -32391,6 +32666,7 @@ router.get("/reports/org-leave-balance", async (req, res) => {
           const bal = balanceData.find(b => b.userId === staff.id && String(b.categoryKey || '').toLowerCase() === keyLower);
           
           let allocated = Number(bal?.allocated !== undefined ? bal.allocated : (cat.leaveCount || 0));
+          let openingUsed = Number(bal?.openingUsed ?? bal?.opening_used ?? 0);
           let used = Number(bal?.used || 0);
           let encashed = Number(bal?.encashed || 0);
           let remaining = Number(bal?.remaining !== undefined ? bal.remaining : Math.max(0, allocated - used - encashed));
@@ -32407,6 +32683,7 @@ router.get("/reports/org-leave-balance", async (req, res) => {
             categoryName: catDisplayName,
             category: catDisplayName,
             allocated,
+            openingUsed,
             used,
             encashed,
             remaining,
@@ -32800,7 +33077,8 @@ router.get("/reports/org-leave-accumulation", async (req, res) => {
 
         const bal = allBalances.find(b => b.userId === staff.id && String(b.categoryKey || "").toLowerCase() === catKeyLower);
         const actualAllocated = bal?.allocated != null ? Number(bal.allocated) : allocated;
-        const remainingTotalBalance = Math.max(0, actualAllocated - totalTakenInFullCycle);
+        const openingUsed = Number(bal?.openingUsed ?? bal?.opening_used ?? 0);
+        const remainingTotalBalance = bal?.remaining != null ? Number(bal.remaining) : Math.max(0, actualAllocated - totalTakenInFullCycle - openingUsed);
 
         let cumulativeAllowed = allocated;
         if (maxLimit != null) {
@@ -32814,7 +33092,7 @@ router.get("/reports/org-leave-accumulation", async (req, res) => {
         let availableThisMonth = 0;
         if (maxLimit != null) {
           if (isAccumulation) {
-            const priorMonthsTaken = Math.max(0, takenInCycleToDate - takenThisMonth);
+            const priorMonthsTaken = Math.max(0, takenInCycleToDate - takenThisMonth) + openingUsed;
             const remainingAccCap = Math.max(0, cumulativeAllowed - priorMonthsTaken);
             availableThisMonth = Math.min(remainingTotalBalance, Math.max(0, remainingAccCap - takenThisMonth));
           } else {
@@ -32845,10 +33123,11 @@ router.get("/reports/org-leave-accumulation", async (req, res) => {
           cycleProgressText: `Month ${elapsedMonths} of ${totalMonthsInCycle}`,
           cumulativeAllowed,
           takenThisMonth,
-          takenInCycleToDate,
+          takenInCycleToDate: Math.round((takenInCycleToDate + openingUsed) * 10) / 10,
           availableThisMonth,
           allocated: actualAllocated,
-          totalUsed: totalTakenInFullCycle,
+          openingUsed,
+          totalUsed: Math.round((totalTakenInFullCycle + openingUsed) * 10) / 10,
           remainingTotalBalance,
           monthBreakdown,
           selectedMonth: targetMonthStr,

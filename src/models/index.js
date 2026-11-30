@@ -1082,6 +1082,18 @@ async function runAggressiveSchemaFix() {
       // Ignore
     }
     try {
+      await sequelize.query(`ALTER TABLE leave_requests ADD COLUMN attachment TEXT NULL DEFAULT NULL`);
+      console.log('[DB FIX] Successfully added column attachment to leave_requests');
+    } catch (e) {
+      // Ignore
+    }
+    try {
+      await sequelize.query(`ALTER TABLE leave_balances ADD COLUMN opening_used DECIMAL(10, 2) NOT NULL DEFAULT 0.00 AFTER used`);
+      console.log('[DB FIX] Successfully added column opening_used to leave_balances');
+    } catch (e) {
+      // Ignore
+    }
+    try {
       await sequelize.query(`ALTER TABLE org_business_info ADD COLUMN signature_url TEXT NULL DEFAULT NULL`);
       console.log('[DB FIX] Successfully added column signature_url to org_business_info');
     } catch (e) {

@@ -9,9 +9,23 @@ const { tenantEnforce } = require('../middleware/tenant');
 const router = express.Router();
 const { getMonthWeekNumber, isWeeklyOffForDate } = require('./weeklyOff');
 const { formatDate } = require('../utils/dateUtils');
+const { upload } = require('../upload');
 
 router.use(authRequired);
 router.use(tenantEnforce);
+
+router.post('/upload', upload.single('file'), (req, res) => {
+  try {
+    if (!req.file) {
+      return res.status(400).json({ success: false, message: 'No file uploaded' });
+    }
+    const fileUrl = `/uploads/${req.file.filename}`;
+    return res.json({ success: true, url: fileUrl, fileUrl });
+  } catch (err) {
+    console.error('Leave attachment upload error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to upload attachment' });
+  }
+});
 
 async function hasLeavePermission(userId, orgAccountId, requiredPerms = ['leave_tab', 'leave_requests_tab', 'leave_encashment_tab']) {
   if (!userId || !orgAccountId) return false;
@@ -351,15 +365,18 @@ async function validateMonthlyLimit({ userId, catKey, catCfg, tpl, startDate, en
     const monthName = new Date(`${monthKey}-01T00:00:00`).toLocaleString('default', { month: 'long', year: 'numeric' });
 
     if (isAccumulation) {
-      const { start: cycleStart } = getCycleRange(tpl.cycle, `${monthKey}-01`, tpl);
+      const { start: cycleStart, end: cycleEnd } = getCycleRange(tpl.cycle, `${monthKey}-01`, tpl);
       const cStart = new Date(`${cycleStart}T00:00:00`);
       const monthsElapsed = (tYear - cStart.getFullYear()) * 12 + (tMonth - 1 - cStart.getMonth()) + 1;
       const maxMonthsInCycle = tpl.cycle === 'quarterly' ? 3 : 12;
       const effectiveMonths = Math.min(Math.max(monthsElapsed, 1), maxMonthsInCycle);
       const cumulativeAllowed = effectiveMonths * maxLimit;
 
+      const lb = await LeaveBalance.findOne({ where: { userId, categoryKey: catKey, cycleStart, cycleEnd } }).catch(() => null);
+      const openingUsed = Number(lb?.openingUsed || lb?.opening_used || 0);
+
       const alreadyTakenInCycle = await getLeavesTakenInWindow(userId, catKey, cycleStart, endOfMonth, excludeRequestId, ['APPROVED']);
-      const totalInCycle = alreadyTakenInCycle + cumulativeSplitRequested;
+      const totalInCycle = openingUsed + alreadyTakenInCycle + cumulativeSplitRequested;
 
       if (totalInCycle > cumulativeAllowed) {
         return {
@@ -383,9 +400,14 @@ async function validateMonthlyLimit({ userId, catKey, catCfg, tpl, startDate, en
 }
 
 // STAFF/ADMIN: create leave request
-router.post('/', requireRole(['staff', 'admin', 'superadmin']), async (req, res) => {
+router.post('/', requireRole(['staff', 'admin', 'superadmin']), (req, res, next) => {
+  upload.single('file')(req, res, (err) => {
+    next();
+  });
+}, async (req, res) => {
   try {
-    const { startDate, endDate, leaveType, reason, categoryKey, userId: targetUserId, status: requestedStatus } = req.body || {};
+    const { startDate, endDate, leaveType, reason, categoryKey, userId: targetUserId, status: requestedStatus, attachment: bodyAttachment } = req.body || {};
+    const attachment = req.file ? `/uploads/${req.file.filename}` : (bodyAttachment || null);
     const effectiveLeaveType = leaveType || categoryKey;
 
     if (!startDate || !endDate || !effectiveLeaveType) {
@@ -539,7 +561,8 @@ router.post('/', requireRole(['staff', 'admin', 'superadmin']), async (req, res)
       reviewedBy: finalStatus === 'APPROVED' ? req.user.id : null,
       reviewedAt: finalStatus === 'APPROVED' ? new Date() : null,
       paidDays,
-      unpaidDays
+      unpaidDays,
+      attachment: attachment || null
     });
 
     if (finalStatus === 'PENDING') {

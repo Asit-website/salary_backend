@@ -11,6 +11,7 @@ module.exports = (sequelize) => {
       cycleEnd: { type: DataTypes.DATEONLY, allowNull: false },
       allocated: { type: DataTypes.DECIMAL(10, 2), allowNull: false, defaultValue: 0 },
       carriedForward: { type: DataTypes.DECIMAL(10, 2), allowNull: false, defaultValue: 0 },
+      openingUsed: { type: DataTypes.DECIMAL(10, 2), allowNull: false, defaultValue: 0, field: 'opening_used' },
       used: { type: DataTypes.DECIMAL(10, 2), allowNull: false, defaultValue: 0 },
       encashed: { type: DataTypes.DECIMAL(10, 2), defaultValue: 0 },
       remaining: { type: DataTypes.DECIMAL(10, 2), defaultValue: 0 },
