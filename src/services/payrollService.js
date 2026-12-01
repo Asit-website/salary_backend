@@ -34,6 +34,66 @@ function getMonthRange(monthKey) {
   return { yy, mm, start, end, endKey };
 }
 
+function normalizeComponentKey(k) {
+  const raw = String(k || '').trim().toLowerCase();
+  const norm = raw.replace(/\s+/g, '_');
+  if (norm === 'provident_fund_employee' || norm === 'pf' || norm === 'provident_fund') return 'provident_fund';
+  if (norm === 'esi_employee' || norm === 'esi') return 'esi';
+  if (norm === 'professional_tax' || norm === 'pt' || norm === 'ptax') return 'professional_tax';
+  if (norm === 'income_tax' || norm === 'tds') return 'tds';
+  return norm;
+}
+
+function getTemplateComponentSets(salaryTemplate) {
+  const earningKeys = new Set();
+  const deductionKeys = new Set();
+  if (!salaryTemplate) return { earningKeys, deductionKeys, hasTemplate: false };
+
+  const parseArr = (val) => {
+    if (!val) return [];
+    if (Array.isArray(val)) return val;
+    if (typeof val === 'string') {
+      try { const p = JSON.parse(val); return Array.isArray(p) ? p : []; } catch { return []; }
+    }
+    return [];
+  };
+
+  for (const item of parseArr(salaryTemplate.earnings)) {
+    if (item?.key) {
+      earningKeys.add(normalizeComponentKey(item.key));
+      earningKeys.add(String(item.key).trim().toLowerCase());
+    }
+  }
+  for (const item of parseArr(salaryTemplate.deductions)) {
+    if (item?.key) {
+      deductionKeys.add(normalizeComponentKey(item.key));
+      deductionKeys.add(String(item.key).trim().toLowerCase());
+    }
+  }
+  return { earningKeys, deductionKeys, hasTemplate: true };
+}
+
+function sanitizeComponentsByTemplate(obj, allowedSet, hasTemplate, preserveBasic = false) {
+  if (!obj || typeof obj !== 'object') return {};
+  const out = {};
+  for (const [k, v] of Object.entries(obj)) {
+    const numVal = Number(v || 0);
+    const norm = normalizeComponentKey(k);
+    const raw = String(k || '').trim().toLowerCase();
+    if (hasTemplate) {
+      // Keep if configured in SalaryTemplate, or basic_salary fallback, or has non-zero computed/adjusted amount
+      if (allowedSet.has(norm) || allowedSet.has(raw) || (preserveBasic && norm === 'basic_salary') || numVal !== 0) {
+        out[k] = v;
+      }
+    } else {
+      if (numVal !== 0 || (preserveBasic && norm === 'basic_salary')) {
+        out[k] = v;
+      }
+    }
+  }
+  return out;
+}
+
 function calculateTenureMonths(joiningDate, targetMonthKey) {
   if (!joiningDate) return 0;
   const join = new Date(joiningDate);
@@ -728,6 +788,10 @@ async function calculateSalary(userId, monthKey, options = {}) {
       const hasDetailedData = Object.values(earnings || {}).some(v => Number(v) > 0) || Object.values(deductions || {}).some(v => Number(v) > 0);
       const isManualWithTotals = line.isManual && totalsObj?.netSalary > 0 && !hasDetailedData;
 
+      const { earningKeys: tplEarns, deductionKeys: tplDeds, hasTemplate } = getTemplateComponentSets(u.salaryTemplate);
+      earnings = sanitizeComponentsByTemplate(earnings, tplEarns, hasTemplate, true);
+      deductions = sanitizeComponentsByTemplate(deductions, tplDeds, hasTemplate, false);
+
       if (isManualWithTotals) {
         // Backfill a basic row so it shows up in PDFs/UI as a non-zero total
         const manualNet = Number(totalsObj.netSalary || 0);
@@ -758,6 +822,7 @@ async function calculateSalary(userId, monthKey, options = {}) {
       if (cycle && cycle.status === 'DRAFT' && line) {
         try {
           await line.update({
+            earnings: earnings,
             deductions: deductions,
             attendanceSummary: attendanceSummary,
             totals: totalsObj
@@ -811,6 +876,8 @@ async function calculateSalary(userId, monthKey, options = {}) {
 
   let earnings = {}, incentives = {}, deductions = {};
 
+  const { earningKeys: tplEarningKeys, deductionKeys: tplDeductionKeys, hasTemplate } = getTemplateComponentSets(u.salaryTemplate);
+
   if (sv && typeof sv === 'object' && (sv.earnings || sv.deductions)) {
     const getVal = (v1, v2, fallback) => {
       const n = Number(v1 ?? v2);
@@ -820,20 +887,26 @@ async function calculateSalary(userId, monthKey, options = {}) {
     earnings = {
       ...(sv.earnings || {}),
       basic_salary: getVal(sv.earnings?.BASIC_SALARY, sv.earnings?.basic_salary, sd.basicSalary),
-      hra: getVal(sv.earnings?.HRA, sv.earnings?.hra, sd.hra),
-      da: getVal(sv.earnings?.DA, sv.earnings?.da, sd.da),
-      special_allowance: getVal(sv.earnings?.SPECIAL_ALLOWANCE, sv.earnings?.special_allowance, sd.specialAllowance),
     };
+    const hraVal = getVal(sv.earnings?.HRA, sv.earnings?.hra, sd.hra);
+    if (hraVal !== 0 || tplEarningKeys.has('hra')) earnings.hra = hraVal;
+    const daVal = getVal(sv.earnings?.DA, sv.earnings?.da, sd.da);
+    if (daVal !== 0 || tplEarningKeys.has('da')) earnings.da = daVal;
+    const saVal = getVal(sv.earnings?.SPECIAL_ALLOWANCE, sv.earnings?.special_allowance, sd.specialAllowance);
+    if (saVal !== 0 || tplEarningKeys.has('special_allowance')) earnings.special_allowance = saVal;
+
     incentives = (sv.incentives && typeof sv.incentives === 'object') ? sv.incentives : {};
-    deductions = {
-      ...(sv.deductions || {}),
-      provident_fund: getVal(sv.deductions?.PROVIDENT_FUND_EMPLOYEE, sv.deductions?.provident_fund, sd.pfDeduction),
-      esi: getVal(sv.deductions?.ESI_EMPLOYEE, sv.deductions?.esi, sd.esiDeduction),
-      professional_tax: getVal(sv.deductions?.['PROFESSIONAL TAX'], sv.deductions?.professional_tax, sd.professionalTax),
-    };
+    deductions = { ...(sv.deductions || {}) };
+
+    const pfVal = getVal(sv.deductions?.PROVIDENT_FUND_EMPLOYEE, sv.deductions?.provident_fund, sd.pfDeduction);
+    if (pfVal !== 0 || tplDeductionKeys.has('provident_fund')) deductions.provident_fund = pfVal;
+    const esiVal = getVal(sv.deductions?.ESI_EMPLOYEE, sv.deductions?.esi, sd.esiDeduction);
+    if (esiVal !== 0 || tplDeductionKeys.has('esi')) deductions.esi = esiVal;
+    const ptVal = getVal(sv.deductions?.['PROFESSIONAL TAX'], sv.deductions?.professional_tax, sd.professionalTax);
+    if (ptVal !== 0 || tplDeductionKeys.has('professional_tax')) deductions.professional_tax = ptVal;
   } else {
-    // Construct from flat fields
-    earnings = {
+    // Construct from flat fields (only include non-zero or template-configured components)
+    const rawEarns = {
       basic_salary: sd.basicSalary,
       hra: sd.hra,
       da: sd.da,
@@ -843,13 +916,15 @@ async function calculateSalary(userId, monthKey, options = {}) {
       telephone_allowance: sd.telephoneAllowance,
       other_allowances: sd.otherAllowances,
     };
-    deductions = {
+    const rawDeds = {
       provident_fund: sd.pfDeduction,
       esi: sd.esiDeduction,
       professional_tax: sd.professionalTax,
       tds: sd.tdsDeduction,
       other_deductions: sd.otherDeductions,
     };
+    earnings = sanitizeComponentsByTemplate(rawEarns, tplEarningKeys, hasTemplate, true);
+    deductions = sanitizeComponentsByTemplate(rawDeds, tplDeductionKeys, hasTemplate, false);
   }
 
   let pfCalculatedFromRule = false;
@@ -1856,7 +1931,9 @@ async function calculateSalary(userId, monthKey, options = {}) {
       }
     }
   } else {
-    finalDeductions.provident_fund = 0;
+    delete finalDeductions.provident_fund;
+    delete finalDeductions.PROVIDENT_FUND;
+    delete finalDeductions.PROVIDENT_FUND_EMPLOYEE;
   }
 
   // 3. APPLY TENURE BONUS (Only if live compute and month matches)
@@ -2120,19 +2197,25 @@ async function calculateSalary(userId, monthKey, options = {}) {
     updatedGrossSalary = updatedTotalEarnings + _totalIncentives;
   }
 
+  // Filter earnings & deductions strictly against assigned Salary Template (avoid zero-valued unconfigured keys like PF: 0)
+  const cleanedEarnings = sanitizeComponentsByTemplate(finalEarnings, tplEarningKeys, hasTemplate, true);
+  const cleanedDeductions = sanitizeComponentsByTemplate(finalDeductions, tplDeductionKeys, hasTemplate, false);
+  const finalTotalEarnings = Object.values(cleanedEarnings).reduce((s, v) => s + (Number(v) || 0), 0);
+  const finalGrossSalary = finalTotalEarnings + _totalIncentives;
+
   // Recalculate total deductions and net salary after overrides
-  const updatedTotalDeductions = Object.values(finalDeductions).reduce((s, v) => s + (Number(v) || 0), 0);
-  const netSalary = updatedGrossSalary - updatedTotalDeductions;
+  const updatedTotalDeductions = Object.values(cleanedDeductions).reduce((s, v) => s + (Number(v) || 0), 0);
+  const netSalary = finalGrossSalary - updatedTotalDeductions;
   // --- End Dynamic Logic ---
 
   return {
     success: true,
     monthKey,
     totals: {
-      totalEarnings: updatedTotalEarnings,
+      totalEarnings: finalTotalEarnings,
       totalIncentives: _totalIncentives,
       totalDeductions: updatedTotalDeductions,
-      grossSalary: updatedGrossSalary,
+      grossSalary: finalGrossSalary,
       netSalary: Math.max(0, netSalary),
       ratio,
       tenureBonusMonthsPaid: newMonthsPaid
@@ -2169,9 +2252,9 @@ async function calculateSalary(userId, monthKey, options = {}) {
       earlyOvertimePay: earlyOvertime.earlyOvertimePay > 0 ? earlyOvertime.earlyOvertimePay : 0,
       tenureBonus: tenureBonusMeta,
     },
-    earnings: finalEarnings,
+    earnings: cleanedEarnings,
     incentives: finalIncentives,
-    deductions: finalDeductions,
+    deductions: cleanedDeductions,
     isProjected: !line,
     isGenerated: !!line,
     payslipPath: line ? line.payslipPath : null,
@@ -2217,10 +2300,10 @@ async function generatePayslipPDF(data, savePath = null) {
   const { Op } = require('sequelize');
 
   // Get Details
-  const employeeName = user.profile ? user.profile.name : (user.name || user.fullName || 'Unknown');
-  const employeeId = user.profile ? user.profile.staffId : user.id;
-  const department = user.profile ? user.profile.department : (user.department || '-');
-  const designation = user.profile ? user.profile.designation : (user.designation || '-');
+  const employeeName = (user.profile && user.profile.name) || user.name || user.fullName || 'Unknown';
+  const employeeId = (user.profile && user.profile.staffId) || user.id;
+  const department = (user.profile && user.profile.department) || user.department || '-';
+  const designation = (user.profile && user.profile.designation) || user.designation || '-';
 
   let businessName = 'Thinktech Software';
   let logoHtml = '';
@@ -2266,8 +2349,17 @@ async function generatePayslipPDF(data, savePath = null) {
   const fmt = (n) => Number(n || 0).toLocaleString('en-IN', { minimumFractionDigits: 0, maximumFractionDigits: 0 });
   const dateFmt = (d) => d ? new Date(d).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }) : '-';
 
+  // Resolve employee SalaryTemplate so only configured components (or non-zero dynamic items) render
+  let tplObj = user.salaryTemplate || null;
+  if (!tplObj && user.salaryTemplateId) {
+    try { tplObj = await SalaryTemplate.findByPk(user.salaryTemplateId); } catch (_) {}
+  }
+  const { earningKeys: pdfEarnKeys, deductionKeys: pdfDedKeys, hasTemplate: pdfHasTpl } = getTemplateComponentSets(tplObj);
+  const cleanPdfEarnings = sanitizeComponentsByTemplate(earnings, pdfEarnKeys, pdfHasTpl, true);
+  const cleanPdfDeductions = sanitizeComponentsByTemplate(deductions, pdfDedKeys, pdfHasTpl, false);
+
   // Prepare earnings & deductions rows
-  const earningRows = Object.entries(earnings || {}).map(([k, v]) =>
+  const earningRows = Object.entries(cleanPdfEarnings).map(([k, v]) =>
     `<tr><td>${k.replace(/_/g, ' ').toUpperCase()}</td><td class="text-right">${fmt(v)}</td></tr>`
   ).join('');
 
@@ -2275,9 +2367,12 @@ async function generatePayslipPDF(data, savePath = null) {
     `<tr><td>${k.replace(/_/g, ' ').toUpperCase()} (Inc.)</td><td class="text-right">${fmt(v)}</td></tr>`
   ).join('');
 
-  const deductionRows = Object.entries(deductions || {}).map(([k, v]) =>
-    `<tr><td>${k.replace(/_/g, ' ').toUpperCase()}</td><td class="text-right">${fmt(v)}</td></tr>`
-  ).join('');
+  const deductionEntries = Object.entries(cleanPdfDeductions);
+  const deductionRows = deductionEntries.length > 0
+    ? deductionEntries.map(([k, v]) =>
+        `<tr><td>${k.replace(/_/g, ' ').toUpperCase()}</td><td class="text-right">${fmt(v)}</td></tr>`
+      ).join('')
+    : `<tr><td colspan="2" style="text-align: center; color: #9ca3af; font-style: italic;">No deductions</td></tr>`;
 
   // Attendance details
   const att = attendanceSummary || {};
