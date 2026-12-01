@@ -13384,6 +13384,41 @@ router.put("/leave/templates/:id", async (req, res) => {
       include: [{ model: LeaveTemplateCategory, as: "categories" }],
     });
 
+    // Sync LeaveBalance allocated/remaining for active cycle of assigned staff
+    try {
+      const todayStr = dayjs().format("YYYY-MM-DD");
+      const effectiveCycle = getCycleRange(updated.cycle || "yearly", todayStr, updated);
+
+      const assignedRows = await StaffLeaveAssignment.findAll({
+        where: { leaveTemplateId: row.id },
+        attributes: ["userId"],
+        raw: true,
+      });
+      const assignedUserIds = [...new Set(assignedRows.map((a) => a.userId))];
+
+      if (assignedUserIds.length > 0 && Array.isArray(updated.categories)) {
+        const existingBals = await LeaveBalance.findAll({
+          where: {
+            userId: { [Op.in]: assignedUserIds },
+            cycleStart: effectiveCycle.start,
+            cycleEnd: effectiveCycle.end,
+          },
+        });
+        for (const lb of existingBals) {
+          const matchedCat = updated.categories.find(
+            (c) => String(c.key || "").toLowerCase() === String(lb.categoryKey || "").toLowerCase()
+          );
+          if (matchedCat) {
+            const newAlloc = Number(matchedCat.leaveCount || 0) + Number(lb.carriedForward || 0);
+            const newRem = Math.max(0, newAlloc - Number(lb.used || 0) - Number(lb.encashed || 0));
+            await lb.update({ allocated: newAlloc, remaining: newRem });
+          }
+        }
+      }
+    } catch (syncErr) {
+      console.warn("LeaveBalance sync after template update failed:", syncErr?.message || syncErr);
+    }
+
     logAudit({
       req,
       action: "LEAVE_TEMPLATE_UPDATE",
@@ -20012,30 +20047,86 @@ router.get("/leave/opening-balances", async (req, res) => {
         }
       });
 
+      const now = dayjs();
+      const cStartDate = new Date(`${cycleStart}T00:00:00`);
+      const cEndDate = new Date(`${cycleEnd}T00:00:00`);
+      const todayDateObj = new Date(`${now.format("YYYY-MM-DD")}T00:00:00`);
+      const totalMonthsInCycle = Math.max(1, (cEndDate.getFullYear() - cStartDate.getFullYear()) * 12 + (cEndDate.getMonth() - cStartDate.getMonth()) + 1);
+      let elapsedMonths = 0;
+      if (todayDateObj >= cStartDate) {
+        if (todayDateObj > cEndDate) {
+          elapsedMonths = totalMonthsInCycle;
+        } else {
+          elapsedMonths = Math.min(
+            totalMonthsInCycle,
+            Math.max(1, (todayDateObj.getFullYear() - cStartDate.getFullYear()) * 12 + (todayDateObj.getMonth() - cStartDate.getMonth()) + 1)
+          );
+        }
+      }
+      const curMonthStart = now.startOf("month").format("YYYY-MM-DD");
+      const curMonthEnd = now.endOf("month").format("YYYY-MM-DD");
+
       const catList = [];
       for (const cat of categories) {
         const catKeyLower = String(cat.key).toLowerCase();
-        const allocated = Number(cat.leaveCount || 0);
+        const baseAllocated = Number(cat.leaveCount || 0);
 
         const bal = balanceMap.get(catKeyLower);
         const openingUsed = Number(bal ? (bal.openingUsed ?? bal.opening_used ?? 0) : 0);
+        const carriedForward = Number(bal?.carriedForward || 0);
+        const encashed = Number(bal?.encashed || 0);
+        const allocated = baseAllocated + carriedForward;
 
         const reqsForCat = approvedLeaves.filter(r => String(r.categoryKey || "").toLowerCase() === catKeyLower);
         const systemUsed = reqsForCat.reduce((sum, r) => sum + Number(r.paidDays || r.days || 0), 0);
 
-        const totalUsed = bal ? Number(bal.used || 0) : (openingUsed + systemUsed);
-        const remaining = bal ? Number(bal.remaining || 0) : Math.max(0, allocated - totalUsed);
+        // Calculate taken to date (up to end of current month) and taken in current month
+        let systemTakenToDate = 0;
+        let systemTakenInCurrentMonth = 0;
+        for (const r of reqsForCat) {
+          const daysVal = Number(r.paidDays || r.days || 0);
+          if (String(r.startDate) <= curMonthEnd) {
+            systemTakenToDate += daysVal;
+          }
+          if (String(r.endDate) >= curMonthStart && String(r.startDate) <= curMonthEnd) {
+            systemTakenInCurrentMonth += daysVal;
+          }
+        }
+
+        const totalUsed = openingUsed + systemUsed;
+        const annualBalance = Math.max(0, Math.round((allocated - totalUsed - encashed) * 10) / 10);
+
+        const maxLimit = cat.maxLeavePerMonth != null ? Number(cat.maxLeavePerMonth) : null;
+        const isAcc = !!(cat.accumulation ?? false);
+        let availableThisMonth = annualBalance;
+        if (maxLimit != null) {
+          if (isAcc) {
+            const cumAllowed = Math.min(allocated, elapsedMonths * maxLimit);
+            const usedToDate = openingUsed + systemTakenToDate;
+            availableThisMonth = Math.min(annualBalance, Math.max(0, cumAllowed - usedToDate));
+          } else {
+            availableThisMonth = Math.min(annualBalance, Math.max(0, maxLimit - systemTakenInCurrentMonth));
+          }
+          availableThisMonth = Math.round(availableThisMonth * 10) / 10;
+        }
 
         catList.push({
           key: catKeyLower,
           name: cat.name || catKeyLower.toUpperCase(),
           allocated,
+          encashed,
           openingUsed,
           systemUsed,
+          systemTakenToDate,
+          systemTakenInCurrentMonth,
           totalUsed,
-          remaining,
-          accumulation: !!(cat.accumulation ?? false),
-          maxLeavePerMonth: cat.maxLeavePerMonth != null ? Number(cat.maxLeavePerMonth) : null
+          remaining: annualBalance,
+          annualBalance,
+          availableThisMonth,
+          elapsedMonths,
+          totalMonthsInCycle,
+          accumulation: isAcc,
+          maxLeavePerMonth: maxLimit
         });
       }
 
@@ -20140,11 +20231,13 @@ router.post("/leave/opening-balances", async (req, res) => {
       });
 
       if (!created) {
+        const effectiveAllocated = allocated + Number(lb.carriedForward || 0);
+        const effectiveRemaining = Math.max(0, effectiveAllocated - totalUsed - Number(lb.encashed || 0));
         await lb.update({
           openingUsed,
           used: totalUsed,
-          remaining,
-          allocated: lb.allocated || allocated,
+          remaining: effectiveRemaining,
+          allocated: effectiveAllocated,
         });
       }
     }
@@ -32648,13 +32741,20 @@ router.get("/reports/org-leave-balance", async (req, res) => {
       const processedKeys = new Set();
 
       let templateCats = [];
+      let activeTpl = null;
+      let activeCycle = null;
       try {
         const asg = await StaffLeaveAssignment.findOne({
           where: { userId: staff.id },
           order: [['effectiveFrom', 'DESC'], ['id', 'DESC']],
           include: [{ model: LeaveTemplate, as: 'template', include: [{ model: LeaveTemplateCategory, as: 'categories' }] }]
         });
-        templateCats = asg?.template?.categories || [];
+        activeTpl = asg?.template || null;
+        templateCats = activeTpl?.categories || [];
+        if (activeTpl) {
+          const todayStr = dayjs().format("YYYY-MM-DD");
+          activeCycle = getCycleRange(activeTpl.cycle || "yearly", todayStr, activeTpl);
+        }
       } catch (_) {}
 
       if (templateCats.length > 0) {
@@ -32663,13 +32763,18 @@ router.get("/reports/org-leave-balance", async (req, res) => {
           if (!keyLower || processedKeys.has(keyLower)) continue;
           processedKeys.add(keyLower);
 
-          const bal = balanceData.find(b => b.userId === staff.id && String(b.categoryKey || '').toLowerCase() === keyLower);
-          
-          let allocated = Number(bal?.allocated !== undefined ? bal.allocated : (cat.leaveCount || 0));
-          let openingUsed = Number(bal?.openingUsed ?? bal?.opening_used ?? 0);
-          let used = Number(bal?.used || 0);
-          let encashed = Number(bal?.encashed || 0);
-          let remaining = Number(bal?.remaining !== undefined ? bal.remaining : Math.max(0, allocated - used - encashed));
+          const bal = balanceData.find(b =>
+            b.userId === staff.id &&
+            String(b.categoryKey || '').toLowerCase() === keyLower &&
+            (!activeCycle || (String(b.cycleStart || '') === activeCycle.start && String(b.cycleEnd || '') === activeCycle.end))
+          );
+
+          const carriedForward = Number(bal?.carriedForward || 0);
+          const allocated = Number(cat.leaveCount || 0) + carriedForward;
+          const openingUsed = Number(bal?.openingUsed ?? bal?.opening_used ?? 0);
+          const used = Number(bal?.used || 0);
+          const encashed = Number(bal?.encashed || 0);
+          const remaining = Math.max(0, allocated - used - encashed);
 
           const catDisplayName = cat.name || categoryNameMap.get(keyLower) || defaultCategoryNames[keyLower] || keyLower.toUpperCase();
 
@@ -32692,8 +32797,11 @@ router.get("/reports/org-leave-balance", async (req, res) => {
         }
       }
 
-      // Include any extra LeaveBalance records for staff
-      const staffBals = balanceData.filter(b => b.userId === staff.id);
+      // Include any extra LeaveBalance records for staff matching current cycle
+      const staffBals = balanceData.filter(b =>
+        b.userId === staff.id &&
+        (!activeCycle || (String(b.cycleStart || '') === activeCycle.start && String(b.cycleEnd || '') === activeCycle.end))
+      );
       for (const bal of staffBals) {
         const keyLower = String(bal.categoryKey || '').toLowerCase();
         if (!keyLower || processedKeys.has(keyLower)) continue;
@@ -33075,10 +33183,18 @@ router.get("/reports/org-leave-accumulation", async (req, res) => {
         takenInCycleToDate = Math.round(takenInCycleToDate * 10) / 10;
         totalTakenInFullCycle = Math.round(totalTakenInFullCycle * 10) / 10;
 
-        const bal = allBalances.find(b => b.userId === staff.id && String(b.categoryKey || "").toLowerCase() === catKeyLower);
-        const actualAllocated = bal?.allocated != null ? Number(bal.allocated) : allocated;
+        const bal = allBalances.find(
+          b => b.userId === staff.id &&
+               String(b.categoryKey || "").toLowerCase() === catKeyLower &&
+               String(b.cycleStart || "") === cycleStart &&
+               String(b.cycleEnd || "") === cycleEnd
+        );
+        const carriedForward = Number(bal?.carriedForward || 0);
+        const actualAllocated = allocated + carriedForward;
         const openingUsed = Number(bal?.openingUsed ?? bal?.opening_used ?? 0);
-        const remainingTotalBalance = bal?.remaining != null ? Number(bal.remaining) : Math.max(0, actualAllocated - totalTakenInFullCycle - openingUsed);
+        const encashed = Number(bal?.encashed || 0);
+        const totalUsedInCycle = Math.round((totalTakenInFullCycle + openingUsed) * 10) / 10;
+        const remainingTotalBalance = Math.max(0, Math.round((actualAllocated - totalUsedInCycle - encashed) * 10) / 10);
 
         let cumulativeAllowed = allocated;
         if (maxLimit != null) {
@@ -42944,9 +43060,10 @@ async function getEffectiveLeaveBalance(userId, categoryKey, onDate) {
 
   if (lb) {
     const used = Number(lb.used || 0);
-    const allocated = Number(lb.allocated || total);
     const carried = Number(lb.carriedForward || 0);
-    const remaining = Number(lb.remaining || Math.max(0, allocated - used));
+    const encashed = Number(lb.encashed || 0);
+    const allocated = total + carried;
+    const remaining = Math.max(0, allocated - used - encashed);
     return { lb, total: allocated, used, remaining, start, end, cycle: cyc, carriedForward: carried };
   }
 

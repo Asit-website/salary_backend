@@ -2662,7 +2662,24 @@ async function generatePayslipPDF(data, savePath = null) {
       'co': 'Compensatory Off'
     };
 
+    const { start: mStartStr, endKey: mEndStr } = getMonthRange(monthKey);
+
     const assignment = await StaffLeaveAssignment.findOne({
+      where: {
+        userId: user.id,
+        effectiveFrom: { [Op.lte]: mEndStr },
+        [Op.or]: [
+          { effectiveTo: null },
+          { effectiveTo: { [Op.gte]: mStartStr } }
+        ]
+      },
+      order: [['effectiveFrom', 'DESC'], ['id', 'DESC']],
+      include: [{
+        model: LeaveTemplate,
+        as: 'template',
+        include: [{ model: LeaveTemplateCategory, as: 'categories' }]
+      }]
+    }) || await StaffLeaveAssignment.findOne({
       where: { userId: user.id },
       order: [['effectiveFrom', 'DESC'], ['id', 'DESC']],
       include: [{
@@ -2672,16 +2689,92 @@ async function generatePayslipPDF(data, savePath = null) {
       }]
     });
 
-    const balances = await LeaveBalance.findAll({ where: { userId: user.id } });
+    const template = assignment?.template || null;
+    const formatYmd = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+
+    let cycleStart = null;
+    let cycleEnd = null;
+    let elapsedMonths = 1;
+
+    if (template) {
+      const cyc = String(template.cycle || 'yearly').toLowerCase();
+      const targetD = new Date(`${mStartStr}T00:00:00`);
+      const y = targetD.getFullYear();
+      const m = targetD.getMonth();
+      const dt = targetD.getDate();
+
+      let sObj, eObj;
+      if (cyc === 'yearly') {
+        let sM = 0;
+        let sD = 1;
+        if (template.cycleStartDate) {
+          const csd = new Date(template.cycleStartDate);
+          if (!isNaN(csd.getTime())) {
+            sM = csd.getMonth();
+            sD = csd.getDate();
+          }
+        }
+        sObj = new Date(y, sM, sD);
+        if (targetD < sObj) sObj = new Date(y - 1, sM, sD);
+        eObj = new Date(sObj.getFullYear() + 1, sM, sD - 1);
+      } else if (cyc === 'quarterly') {
+        let sM = 0;
+        let sD = 1;
+        if (template.cycleStartDate) {
+          const csd = new Date(template.cycleStartDate);
+          if (!isNaN(csd.getTime())) {
+            sM = csd.getMonth();
+            sD = csd.getDate();
+          }
+        }
+        const mDiff = (m - sM + 12) % 12;
+        const qIdx = Math.floor(mDiff / 3);
+        const cStartM = (sM + qIdx * 3) % 12;
+        let cStartY = y;
+        if (m < sM && cStartM >= sM) cStartY--;
+        sObj = new Date(cStartY, cStartM, sD);
+        eObj = new Date(sObj.getFullYear(), sObj.getMonth() + 3, sD - 1);
+      } else {
+        const sDay = Number(template.cycleStartDay || 1);
+        sObj = new Date(y, m, sDay);
+        if (dt < sDay) sObj = new Date(y, m - 1, sDay);
+        eObj = new Date(sObj.getFullYear(), sObj.getMonth() + 1, sDay - 1);
+      }
+
+      cycleStart = formatYmd(sObj);
+      cycleEnd = formatYmd(eObj);
+      const totalMonthsInCycle = Math.max(1, (eObj.getFullYear() - sObj.getFullYear()) * 12 + (eObj.getMonth() - sObj.getMonth()) + 1);
+      elapsedMonths = Math.min(
+        totalMonthsInCycle,
+        Math.max(1, (targetD.getFullYear() - sObj.getFullYear()) * 12 + (targetD.getMonth() - sObj.getMonth()) + 1)
+      );
+    }
+
+    const balWhere = { userId: user.id };
+    if (cycleStart && cycleEnd) {
+      balWhere.cycleStart = cycleStart;
+      balWhere.cycleEnd = cycleEnd;
+    }
+    const balances = await LeaveBalance.findAll({ where: balWhere });
     const balanceMap = new Map();
     balances.forEach(b => {
       balanceMap.set(String(b.categoryKey || '').trim().toLowerCase(), b);
     });
 
+    const leaveReqWhere = {
+      userId: user.id,
+      status: 'APPROVED',
+    };
+    if (cycleStart && cycleEnd) {
+      leaveReqWhere.startDate = { [Op.gte]: cycleStart };
+      leaveReqWhere.endDate = { [Op.lte]: cycleEnd };
+    }
+    const approvedLeaves = await LeaveRequest.findAll({ where: leaveReqWhere }).catch(() => []);
+
     const leaveItems = [];
     const handledKeys = new Set();
 
-    const categories = assignment?.template?.categories || [];
+    const categories = template?.categories || [];
     for (const cat of categories) {
       const rawKey = String(cat.key || '').trim().toLowerCase();
       handledKeys.add(rawKey);
@@ -2692,19 +2785,54 @@ async function generatePayslipPDF(data, savePath = null) {
         displayName += ` (${String(cat.key).toUpperCase()})`;
       }
 
-      const allocated = b ? Number(b.allocated || 0) : Number(cat.leaveCount || 0);
-      const used = b ? Number(b.used || 0) : 0;
-      const remaining = b ? Number(b.remaining || 0) : allocated;
+      const carriedForward = Number(b?.carriedForward || 0);
+      const allocated = Number(cat.leaveCount || 0) + carriedForward;
+      const openingUsed = Number(b?.openingUsed ?? b?.opening_used ?? 0);
+      const encashed = Number(b?.encashed || 0);
+
+      const reqsForCat = approvedLeaves.filter(r => String(r.categoryKey || '').trim().toLowerCase() === rawKey);
+      let systemUsedFullCycle = 0;
+      let systemUsedToDate = 0;
+      let systemTakenInMonth = 0;
+
+      for (const r of reqsForCat) {
+        const dVal = Number(r.paidDays ?? r.days ?? 0);
+        systemUsedFullCycle += dVal;
+        if (String(r.startDate) <= mEndStr) {
+          systemUsedToDate += dVal;
+        }
+        if (String(r.endDate) >= mStartStr && String(r.startDate) <= mEndStr) {
+          systemTakenInMonth += dVal;
+        }
+      }
+
+      const totalUsedFull = Math.round((openingUsed + systemUsedFullCycle) * 10) / 10;
+      const usedToDate = Math.round((openingUsed + systemUsedToDate) * 10) / 10;
+      const annualBalance = Math.max(0, Math.round((allocated - totalUsedFull - encashed) * 10) / 10);
+
+      const maxLimit = cat.maxLeavePerMonth != null ? Number(cat.maxLeavePerMonth) : null;
+      const isAcc = !!(cat.accumulation === true || cat.accumulation === 1);
+      let availableThisMonth = annualBalance;
+      if (maxLimit != null) {
+        if (isAcc) {
+          const cumAllowed = Math.min(allocated, elapsedMonths * maxLimit);
+          availableThisMonth = Math.min(annualBalance, Math.max(0, cumAllowed - usedToDate));
+        } else {
+          availableThisMonth = Math.min(annualBalance, Math.max(0, maxLimit - systemTakenInMonth));
+        }
+        availableThisMonth = Math.round(availableThisMonth * 10) / 10;
+      }
 
       leaveItems.push({
         name: displayName,
         allocated,
-        used,
-        remaining
+        used: usedToDate,
+        availableThisMonth,
+        annualBalance
       });
     }
 
-    // Also include any balances not defined in assigned template
+    // Also include any balances not defined in assigned template for this cycle
     for (const [rawKey, b] of balanceMap.entries()) {
       if (!handledKeys.has(rawKey)) {
         handledKeys.add(rawKey);
@@ -2720,7 +2848,8 @@ async function generatePayslipPDF(data, savePath = null) {
           name: displayName,
           allocated,
           used,
-          remaining
+          availableThisMonth: remaining,
+          annualBalance: remaining
         });
       }
     }
@@ -2733,15 +2862,18 @@ async function generatePayslipPDF(data, savePath = null) {
           <td style="text-align: center; color: ${item.used > 0 ? '#d97706' : '#6b7280'}; font-weight: ${item.used > 0 ? '700' : 'normal'};">${item.used} days</td>
           <td style="text-align: center;">
             <span class="status-badge" style="background: #ecfdf5; color: #047857; font-size: 10px; padding: 2px 8px;">
-              ${item.remaining} days
+              ${item.availableThisMonth} days
             </span>
+          </td>
+          <td style="text-align: center; font-weight: 700; color: ${item.annualBalance > 0 ? '#15803d' : '#dc2626'};">
+            ${item.annualBalance} days
           </td>
         </tr>
       `).join('');
     } else {
       leaveRowsHtml = `
         <tr>
-          <td colspan="4" style="text-align: center; color: #9ca3af; font-style: italic; padding: 8px;">
+          <td colspan="5" style="text-align: center; color: #9ca3af; font-style: italic; padding: 8px;">
             No leave policy assigned for this employee.
           </td>
         </tr>
@@ -3019,10 +3151,11 @@ async function generatePayslipPDF(data, savePath = null) {
           <table class="leave-summary-table">
             <thead>
               <tr>
-                <th style="width: 40%;">Leave Type</th>
-                <th style="width: 20%; text-align: center;">Total Assigned</th>
-                <th style="width: 20%; text-align: center;">Used</th>
-                <th style="width: 20%; text-align: center;">Balance Available</th>
+                <th style="width: 32%;">Leave Type</th>
+                <th style="width: 17%; text-align: center;">Total Assigned</th>
+                <th style="width: 15%; text-align: center;">Used</th>
+                <th style="width: 18%; text-align: center;">Avail. This Month</th>
+                <th style="width: 18%; text-align: center;">Annual Balance</th>
               </tr>
             </thead>
             <tbody>

@@ -165,9 +165,10 @@ async function getEffectiveLeaveBalance(userId, categoryKey, onDate) {
 
   if (lb) {
     const used = Number(lb.used || 0);
-    const allocated = Number(lb.allocated || total);
     const carried = Number(lb.carriedForward || 0);
-    const remaining = Number(lb.remaining || Math.max(0, allocated - used));
+    const encashed = Number(lb.encashed || 0);
+    const allocated = total + carried;
+    const remaining = Math.max(0, allocated - used - encashed);
     return { lb, total: allocated, used, remaining, start, end, cycle: cyc, carriedForward: carried };
   }
 
@@ -246,17 +247,62 @@ router.get('/categories', requireRole(['staff', 'admin', 'superadmin']), async (
     const cycle = tpl.cycle || 'monthly';
     const { start, end } = getCycleRange(cycle, forDate, tpl);
 
+    const monthKey = forDate.slice(0, 7);
+    const [tYear, tMonth] = monthKey.split('-').map(Number);
+    const endOfMonth = formatDate(new Date(tYear, tMonth, 0));
+    const monthName = new Date(`${monthKey}-01T00:00:00`).toLocaleString('en-US', { month: 'short', year: 'numeric' });
+
     const categories = await Promise.all((tpl.categories || []).map(async (c) => {
       const balanceInfo = await getEffectiveLeaveBalance(userId, c.key, forDate);
+      const maxLimit = c.maxLeavePerMonth != null ? Number(c.maxLeavePerMonth) : null;
+      const isAcc = !!(c.accumulation === true || c.accumulation === 1);
+      const hasMonthlyLimit = maxLimit != null && maxLimit > 0;
+
       if (!balanceInfo) {
-        return { key: c.key, name: c.name, total: Number(c.leaveCount || 0), used: 0, remaining: Number(c.leaveCount || 0) };
+        return {
+          key: String(c.key).toLowerCase(),
+          name: c.name,
+          total: Number(c.leaveCount || 0),
+          used: 0,
+          remaining: Number(c.leaveCount || 0),
+          maxLeavePerMonth: maxLimit,
+          accumulation: isAcc,
+          hasMonthlyLimit,
+          availableThisMonth: hasMonthlyLimit ? Math.min(Number(c.leaveCount || 0), maxLimit) : null,
+          monthName
+        };
       }
+
+      let availableThisMonth = null;
+      if (hasMonthlyLimit) {
+        if ((cycle === 'yearly' || cycle === 'quarterly') && isAcc) {
+          const cStart = new Date(`${balanceInfo.start}T00:00:00`);
+          const monthsElapsed = (tYear - cStart.getFullYear()) * 12 + (tMonth - 1 - cStart.getMonth()) + 1;
+          const maxMonthsInCycle = cycle === 'quarterly' ? 3 : 12;
+          const effectiveMonths = Math.min(Math.max(monthsElapsed, 1), maxMonthsInCycle);
+          const cumulativeAllowed = Math.min(balanceInfo.total, effectiveMonths * maxLimit);
+          const openingUsed = Number(balanceInfo.lb?.openingUsed || balanceInfo.lb?.opening_used || 0);
+          const alreadyTakenInCycle = await getLeavesTakenInWindow(userId, c.key, balanceInfo.start, endOfMonth, null, ['APPROVED']);
+          const usedToDate = openingUsed + alreadyTakenInCycle;
+          availableThisMonth = Math.max(0, Math.min(balanceInfo.remaining, cumulativeAllowed - usedToDate));
+        } else {
+          const takenInMonth = await getLeavesTakenInMonth(userId, c.key, monthKey, null, ['APPROVED']);
+          availableThisMonth = Math.max(0, Math.min(balanceInfo.remaining, maxLimit - takenInMonth));
+        }
+        availableThisMonth = Math.round(availableThisMonth * 10) / 10;
+      }
+
       return {
         key: String(c.key).toLowerCase(),
         name: c.name,
         total: balanceInfo.total,
         used: balanceInfo.used,
-        remaining: balanceInfo.remaining
+        remaining: balanceInfo.remaining,
+        maxLeavePerMonth: maxLimit,
+        accumulation: isAcc,
+        hasMonthlyLimit,
+        availableThisMonth,
+        monthName
       };
     }));
 
