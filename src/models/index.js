@@ -147,6 +147,10 @@ const definePmsCompetency = require('./PmsCompetency');
 const definePmsCompetencyAssessment = require('./PmsCompetencyAssessment');
 const definePmsSalaryRevision = require('./PmsSalaryRevision');
 const defineTeamAssignment = require('./TeamAssignment');
+const defineBlogCategory = require('./BlogCategory');
+const defineBlog = require('./Blog');
+const defineVideoCategory = require('./VideoCategory');
+const defineVideoTutorial = require('./VideoTutorial');
 
 
 
@@ -300,6 +304,16 @@ const PmsCompetency = definePmsCompetency(sequelize);
 const PmsCompetencyAssessment = definePmsCompetencyAssessment(sequelize);
 const PmsSalaryRevision = definePmsSalaryRevision(sequelize);
 const TeamAssignment = defineTeamAssignment(sequelize);
+const BlogCategory = defineBlogCategory(sequelize);
+const Blog = defineBlog(sequelize);
+const VideoCategory = defineVideoCategory(sequelize);
+const VideoTutorial = defineVideoTutorial(sequelize);
+
+BlogCategory.hasMany(Blog, { foreignKey: 'categoryId', as: 'blogs' });
+Blog.belongsTo(BlogCategory, { foreignKey: 'categoryId', as: 'category' });
+
+VideoCategory.hasMany(VideoTutorial, { foreignKey: 'categoryId', as: 'videos' });
+VideoTutorial.belongsTo(VideoCategory, { foreignKey: 'categoryId', as: 'category' });
 
 OrgAccount.hasMany(TeamAssignment, { foreignKey: 'orgAccountId', as: 'teamAssignments' });
 TeamAssignment.belongsTo(OrgAccount, { foreignKey: 'orgAccountId', as: 'orgAccount' });
@@ -1305,4 +1319,8 @@ module.exports = {
   PmsCompetencyAssessment,
   PmsSalaryRevision,
   TeamAssignment,
+  BlogCategory,
+  Blog,
+  VideoCategory,
+  VideoTutorial,
 };
