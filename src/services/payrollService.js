@@ -1012,7 +1012,12 @@ async function calculateSalary(userId, monthKey, options = {}) {
   const attObjMap = {};
   for (const a of atts) {
     const k = String(a.date || '').slice(0, 10);
-    attMap[k] = String(a.status || '').toLowerCase();
+    let st = String(a.status || '').toLowerCase();
+    // Treat single punch-in without checkout (where status remained null) as present, consistent with biometric/history
+    if (!st && (a.punchedInAt || Number(a.totalWorkHours || 0) > 0)) {
+      st = 'present';
+    }
+    attMap[k] = st;
     attObjMap[k] = a;
   }
 

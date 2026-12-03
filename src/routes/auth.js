@@ -1010,6 +1010,147 @@ router.post('/verify-otp', authLimiter, async (req, res) => {
   }
 });
 
+async function buildOrganizationsForUsers(allUsers) {
+  const orgMap = new Map();
+  for (const u of allUsers) {
+    if (!u.orgAccountId) continue;
+    if (u.role === 'staff') {
+      let hasSidebarAccess = false;
+      try {
+        const { StaffBadge, Badge } = require('../models');
+        const badgeCount = await StaffBadge.count({
+          where: { userId: u.id, orgAccountId: u.orgAccountId, isActive: true },
+          include: [{ model: Badge, as: 'badge', where: { isActive: true }, required: true }]
+        });
+        hasSidebarAccess = badgeCount > 0;
+      } catch (_) {}
+
+      const baseName = u.orgAccount?.name || `Organization ${u.orgAccountId}`;
+      if (hasSidebarAccess) {
+        const adminKey = `admin-${u.orgAccountId}`;
+        if (!orgMap.has(adminKey)) {
+          orgMap.set(adminKey, {
+            id: u.orgAccountId,
+            orgAccountId: u.orgAccountId,
+            name: `${baseName} (Management Portal)`,
+            role: 'staff',
+            portal: 'admin',
+            isStaffPortal: false,
+            hasSidebarAccess: true
+          });
+        }
+      }
+      const staffKey = `staff-${u.orgAccountId}`;
+      if (!orgMap.has(staffKey)) {
+        orgMap.set(staffKey, {
+          id: `staff-${u.orgAccountId}`,
+          orgAccountId: u.orgAccountId,
+          name: `${baseName} (Staff Portal)`,
+          role: 'staff',
+          portal: 'staff',
+          isStaffPortal: true,
+          hasSidebarAccess
+        });
+      }
+    } else {
+      const key = `${u.orgAccountId}-${u.role}`;
+      if (!orgMap.has(key)) {
+        orgMap.set(key, {
+          id: u.orgAccountId,
+          orgAccountId: u.orgAccountId,
+          name: u.orgAccount?.name || `Organization ${u.orgAccountId}`,
+          role: u.role,
+          portal: 'admin',
+          isStaffPortal: false
+        });
+      }
+    }
+  }
+
+  const selectableOrgs = Array.from(orgMap.values());
+  const others = allUsers.filter(u => {
+    let perms = u.permissions;
+    if (typeof perms === 'string') {
+      try { perms = JSON.parse(perms); } catch (e) { }
+    }
+    return !u.orgAccountId || (perms && perms.superadmin_access === true);
+  }).map(u => {
+    let perms = u.permissions;
+    if (typeof perms === 'string') {
+      try { perms = JSON.parse(perms); } catch (e) { }
+    }
+    const isSuper = u.role === 'superadmin' || (perms && perms.superadmin_access === true);
+    const isPartner = u.role === 'channel_partner';
+    return {
+      id: isSuper ? `superadmin-${u.id}` : (isPartner ? `partner-${u.id}` : (u.orgAccountId ? u.orgAccountId : `panel-${u.id}`)),
+      name: isSuper ? 'Super Admin Permissions' : (isPartner ? 'Channel Partner Panel' : `Panel (${u.role})`),
+      role: u.role,
+      isSuperadminPanel: isSuper
+    };
+  });
+
+  const canCreateOrg = allUsers.some(u => {
+    if (u.role === 'admin') return true;
+    let p = u.permissions;
+    if (typeof p === 'string') { try { p = JSON.parse(p); } catch (_) {} }
+    return !!(p && p.add_organization === true);
+  });
+
+  return {
+    organizations: [...selectableOrgs, ...others],
+    canCreateOrg
+  };
+}
+
+router.get('/my-organizations', async (req, res) => {
+  try {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      return res.status(401).json({ success: false, message: 'Unauthorized' });
+    }
+    const token = authHeader.split(' ')[1];
+    const secret = getJwtSecret();
+    let decoded;
+    try {
+      decoded = jwt.verify(token, secret);
+    } catch (err) {
+      return res.status(401).json({ success: false, message: 'Invalid token' });
+    }
+
+    let phone = decoded.phone;
+    if (!phone && decoded.id) {
+      const u = await User.findByPk(decoded.id);
+      phone = u?.phone;
+    }
+    if (!phone) {
+      return res.status(401).json({ success: false, message: 'Invalid session' });
+    }
+
+    const normalizedPhone = normalizePhone(phone);
+    const allUsers = await User.findAll({
+      where: {
+        [require('sequelize').Op.or]: [
+          { phone: String(phone) },
+          { phone: String(normalizedPhone) }
+        ]
+      },
+      include: [{ model: OrgAccount, as: 'orgAccount' }],
+      order: [['id', 'ASC']]
+    });
+
+    const { organizations, canCreateOrg } = await buildOrganizationsForUsers(allUsers);
+    return res.json({
+      success: true,
+      phone: normalizedPhone,
+      organizations,
+      canCreateOrg
+    });
+  } catch (e) {
+    console.error('GET /auth/my-organizations failed:', e);
+    return res.status(500).json({ success: false, message: 'Failed to fetch organizations' });
+  }
+});
+
 router.post('/switch-account', async (req, res) => {
   try {
     const { orgId } = req.body;
@@ -1467,28 +1608,17 @@ router.post('/add-organization', async (req, res) => {
 
     // Return updated list of organizations
     const allUsers = await User.findAll({
-      where: { phone: String(phone) },
-      include: [{ model: OrgAccount, as: 'orgAccount' }]
+      where: {
+        [require('sequelize').Op.or]: [
+          { phone: String(phone) },
+          { phone: String(normalizedPhone) }
+        ]
+      },
+      include: [{ model: OrgAccount, as: 'orgAccount' }],
+      order: [['id', 'ASC']]
     });
 
-    const orgMap = new Map();
-    allUsers.forEach(u => {
-      if (!u.orgAccountId) return;
-      const key = `${u.orgAccountId}-${u.role}`;
-      if (!orgMap.has(key)) {
-        orgMap.set(key, {
-          id: u.orgAccountId,
-          name: u.orgAccount?.name || `Organization ${u.orgAccountId}`,
-          role: u.role
-        });
-      }
-    });
-
-    const others = allUsers.filter(u => !u.orgAccountId).map(u => ({
-      id: null,
-      name: u.role === 'superadmin' ? 'Super Admin Panel' : 'Channel Partner Panel',
-      role: u.role
-    }));
+    const { organizations: updatedOrgs, canCreateOrg: updatedCanCreate } = await buildOrganizationsForUsers(allUsers);
 
     logAudit({
       req,
@@ -1504,7 +1634,8 @@ router.post('/add-organization', async (req, res) => {
 
     return res.json({
       success: true,
-      organizations: [...Array.from(orgMap.values()), ...others]
+      organizations: updatedOrgs,
+      canCreateOrg: updatedCanCreate
     });
 
   } catch (e) {

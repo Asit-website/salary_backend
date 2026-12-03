@@ -10,6 +10,16 @@ const { DEFAULT_USER_PASSWORD, hashPassword, hashDefaultPassword } = require("..
 
 const exceljs = require("exceljs");
 
+// Treat a single punch-in without checkout (status null/empty) as present for payroll & reports
+function resolveAttendanceStatusKey(att) {
+  if (!att) return "";
+  let st = String(att.status || "").trim().toLowerCase();
+  if (!st && (att.punchedInAt || Number(att.totalWorkHours || 0) > 0)) {
+    st = "present";
+  }
+  return st;
+}
+
 function getCellValue(cell) {
   if (!cell || cell.value === null || cell.value === undefined) return null;
   const val = cell.value;
@@ -4969,118 +4979,6 @@ router.get("/payroll/:cycleId/export", async (req, res) => {
       col.width = Math.min(30, Math.max(12, maxLen));
     });
 
-    if (staffAdvances.length > 0) {
-      const reconSheet = workbook.addWorksheet("Advance Reconciliation");
-      reconSheet.mergeCells("A1:H1");
-      const rTitle = reconSheet.getRow(1);
-      rTitle.height = 36;
-      for (let i = 1; i <= 8; i++) {
-        const cell = rTitle.getCell(i);
-        cell.font = { name: "Arial", size: 13, bold: true, color: { argb: "FFFFFFFF" } };
-        cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FF0F3B8C" } };
-        cell.alignment = { horizontal: "center", vertical: "middle" };
-      }
-      rTitle.getCell(1).value = `${companyName} - ADVANCE AGAINST EXPENSE & PAYROLL RECONCILIATION`;
-
-      const rHeader = reconSheet.getRow(3);
-      rHeader.values = [
-        "Staff Name",
-        "Department",
-        "Advance Taken (₹)",
-        "Approved Claims (₹)",
-        "Direct Paid (₹)",
-        "Net Claims for Payroll (₹)",
-        "Payroll Settlement Result",
-        "Advance Details & Notes"
-      ];
-      rHeader.height = 26;
-      rHeader.eachCell((cell) => {
-        cell.font = { name: "Arial", size: 11, bold: true, color: { argb: "FFFFFFFF" } };
-        cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FF1E293B" } };
-        cell.alignment = { horizontal: "center", vertical: "middle" };
-      });
-
-      reconSheet.columns = [
-        { key: "staffName", width: 25 },
-        { key: "department", width: 18 },
-        { key: "advanceTaken", width: 20 },
-        { key: "approvedClaims", width: 20 },
-        { key: "directPaid", width: 18 },
-        { key: "netClaims", width: 22 },
-        { key: "payrollResult", width: 34 },
-        { key: "advanceDetails", width: 35 }
-      ];
-
-      const staffClaimsMap = {};
-      rows.forEach(r => {
-        if (!staffClaimsMap[r.userId]) staffClaimsMap[r.userId] = [];
-        staffClaimsMap[r.userId].push(r);
-      });
-
-      const uniqueStaffWithAdvance = Object.keys(advanceMap);
-      uniqueStaffWithAdvance.forEach(sId => {
-        const uId = Number(sId);
-        const uAdvs = advanceMap[uId] || [];
-        const uClaims = staffClaimsMap[uId] || [];
-        const totalAdv = uAdvs.reduce((sum, a) => sum + Number(a.amount || 0), 0);
-        const totalApproved = uClaims.reduce((sum, c) => {
-          if (c.status === 'approved' || c.status === 'settled') {
-            return sum + (c.approvedAmount !== null && c.approvedAmount !== undefined ? Number(c.approvedAmount) : Number(c.amount || 0));
-          }
-          return sum;
-        }, 0);
-        const totalDirectPaid = uClaims.reduce((sum, c) => sum + Number(c.paidAmount || 0), 0);
-        const netToSettle = Math.max(0, totalApproved - totalDirectPaid);
-        const diff = netToSettle - totalAdv;
-
-        let resultText = "";
-        if (diff < 0) {
-          resultText = `- ₹${Math.abs(diff).toLocaleString('en-IN', { minimumFractionDigits: 2 })} (DEDUCTED FROM SALARY)`;
-        } else if (diff > 0) {
-          resultText = `+ ₹${diff.toLocaleString('en-IN', { minimumFractionDigits: 2 })} (REIMBURSED IN SALARY)`;
-        } else {
-          resultText = "₹0.00 (FULLY BALANCED / MATCHED)";
-        }
-
-        const advDetailsStr = uAdvs.map(a => `ADV-${a.id} (${dayjs(a.advanceDate).format('YYYY-MM-DD')}): ₹${Number(a.amount).toFixed(2)}${a.notes ? ` - ${a.notes}` : ''}`).join('; ');
-
-        const addedRow = reconSheet.addRow({
-          staffName: staffMap[uId]?.staffName || `Staff #${uId}`,
-          department: staffMap[uId]?.department || "-",
-          advanceTaken: totalAdv,
-          approvedClaims: totalApproved,
-          directPaid: totalDirectPaid,
-          netClaims: netToSettle,
-          payrollResult: resultText,
-          advanceDetails: advDetailsStr
-        });
-
-        addedRow.eachCell((cell, colNum) => {
-          cell.font = { name: "Arial", size: 10 };
-          cell.border = {
-            top: { style: "thin", color: { argb: "FFCBD5E1" } },
-            bottom: { style: "thin", color: { argb: "FFCBD5E1" } },
-            left: { style: "thin", color: { argb: "FFCBD5E1" } },
-            right: { style: "thin", color: { argb: "FFCBD5E1" } }
-          };
-          if ([3, 4, 5, 6].includes(colNum)) {
-            cell.alignment = { horizontal: "right", vertical: "middle" };
-            cell.numFmt = '"₹"#,##0.00';
-          } else if (colNum === 7) {
-            cell.alignment = { horizontal: "center", vertical: "middle" };
-            cell.font = {
-              name: "Arial",
-              size: 10,
-              bold: true,
-              color: { argb: diff < 0 ? "FFDC2626" : diff > 0 ? "FF16A34A" : "FF2563EB" }
-            };
-          } else {
-            cell.alignment = { horizontal: "left", vertical: "middle" };
-          }
-        });
-      });
-    }
-
     res.setHeader(
       "Content-Type",
       "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -7088,6 +6986,8 @@ router.get("/staff/:id/salary-compute", async (req, res) => {
       attributes: [
         "status",
         "date",
+        "punchedInAt",
+        "totalWorkHours",
         "overtimeMinutes",
         "breakDeductionAmount",
         "breakRuleId",
@@ -7098,9 +6998,7 @@ router.get("/staff/:id/salary-compute", async (req, res) => {
 
     const attMap = {};
     for (const a of atts) {
-      attMap[String(a.date).slice(0, 10)] = String(
-        a.status || "",
-      ).toLowerCase();
+      attMap[String(a.date).slice(0, 10)] = resolveAttendanceStatusKey(a);
     }
 
     // Paid/unpaid leave sets from approved requests
@@ -8622,7 +8520,7 @@ router.post("/payroll/:cycleId/compute", async (req, res) => {
       for (const a of atts) {
         const key = String(a.date || "").slice(0, 10);
 
-        attMap[key] = String(a.status || "").toLowerCase();
+        attMap[key] = resolveAttendanceStatusKey(a);
       }
 
       // Build paid/unpaid leave per-day sets from approved leave requests
@@ -17410,6 +17308,118 @@ router.get("/expenses/export", async (req, res) => {
       });
     });
 
+    if (staffAdvances.length > 0) {
+      const reconSheet = workbook.addWorksheet("Advance Reconciliation");
+      reconSheet.mergeCells("A1:H1");
+      const rTitle = reconSheet.getRow(1);
+      rTitle.height = 36;
+      for (let i = 1; i <= 8; i++) {
+        const cell = rTitle.getCell(i);
+        cell.font = { name: "Arial", size: 13, bold: true, color: { argb: "FFFFFFFF" } };
+        cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FF0F3B8C" } };
+        cell.alignment = { horizontal: "center", vertical: "middle" };
+      }
+      rTitle.getCell(1).value = `${companyName} - ADVANCE AGAINST EXPENSE & PAYROLL RECONCILIATION`;
+
+      const rHeader = reconSheet.getRow(3);
+      rHeader.values = [
+        "Staff Name",
+        "Department",
+        "Advance Taken (₹)",
+        "Approved Claims (₹)",
+        "Direct Paid (₹)",
+        "Net Claims for Payroll (₹)",
+        "Payroll Settlement Result",
+        "Advance Details & Notes"
+      ];
+      rHeader.height = 26;
+      rHeader.eachCell((cell) => {
+        cell.font = { name: "Arial", size: 11, bold: true, color: { argb: "FFFFFFFF" } };
+        cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FF1E293B" } };
+        cell.alignment = { horizontal: "center", vertical: "middle" };
+      });
+
+      reconSheet.columns = [
+        { key: "staffName", width: 25 },
+        { key: "department", width: 18 },
+        { key: "advanceTaken", width: 20 },
+        { key: "approvedClaims", width: 20 },
+        { key: "directPaid", width: 18 },
+        { key: "netClaims", width: 22 },
+        { key: "payrollResult", width: 34 },
+        { key: "advanceDetails", width: 35 }
+      ];
+
+      const staffClaimsMap = {};
+      rows.forEach(r => {
+        if (!staffClaimsMap[r.userId]) staffClaimsMap[r.userId] = [];
+        staffClaimsMap[r.userId].push(r);
+      });
+
+      const uniqueStaffWithAdvance = Object.keys(advanceMap);
+      uniqueStaffWithAdvance.forEach(sId => {
+        const uId = Number(sId);
+        const uAdvs = advanceMap[uId] || [];
+        const uClaims = staffClaimsMap[uId] || [];
+        const totalAdv = uAdvs.reduce((sum, a) => sum + Number(a.amount || 0), 0);
+        const totalApproved = uClaims.reduce((sum, c) => {
+          if (c.status === 'approved' || c.status === 'settled') {
+            return sum + (c.approvedAmount !== null && c.approvedAmount !== undefined ? Number(c.approvedAmount) : Number(c.amount || 0));
+          }
+          return sum;
+        }, 0);
+        const totalDirectPaid = uClaims.reduce((sum, c) => sum + Number(c.paidAmount || 0), 0);
+        const netToSettle = Math.max(0, totalApproved - totalDirectPaid);
+        const diff = netToSettle - totalAdv;
+
+        let resultText = "";
+        if (diff < 0) {
+          resultText = `- ₹${Math.abs(diff).toLocaleString('en-IN', { minimumFractionDigits: 2 })} (DEDUCTED FROM SALARY)`;
+        } else if (diff > 0) {
+          resultText = `+ ₹${diff.toLocaleString('en-IN', { minimumFractionDigits: 2 })} (REIMBURSED IN SALARY)`;
+        } else {
+          resultText = "₹0.00 (FULLY BALANCED / MATCHED)";
+        }
+
+        const advDetailsStr = uAdvs.map(a => `ADV-${a.id} (${dayjs(a.advanceDate).format('YYYY-MM-DD')}): ₹${Number(a.amount).toFixed(2)}${a.notes ? ` - ${a.notes}` : ''}`).join('; ');
+
+        const addedRow = reconSheet.addRow({
+          staffName: staffMap[uId]?.staffName || `Staff #${uId}`,
+          department: staffMap[uId]?.department || "-",
+          advanceTaken: totalAdv,
+          approvedClaims: totalApproved,
+          directPaid: totalDirectPaid,
+          netClaims: netToSettle,
+          payrollResult: resultText,
+          advanceDetails: advDetailsStr
+        });
+
+        addedRow.eachCell((cell, colNum) => {
+          cell.font = { name: "Arial", size: 10 };
+          cell.border = {
+            top: { style: "thin", color: { argb: "FFCBD5E1" } },
+            bottom: { style: "thin", color: { argb: "FFCBD5E1" } },
+            left: { style: "thin", color: { argb: "FFCBD5E1" } },
+            right: { style: "thin", color: { argb: "FFCBD5E1" } }
+          };
+          if ([3, 4, 5, 6].includes(colNum)) {
+            cell.alignment = { horizontal: "right", vertical: "middle" };
+            cell.numFmt = '"₹"#,##0.00';
+          } else if (colNum === 7) {
+            cell.alignment = { horizontal: "center", vertical: "middle" };
+            cell.font = {
+              name: "Arial",
+              size: 10,
+              bold: true,
+              color: { argb: diff < 0 ? "FFDC2626" : diff > 0 ? "FF16A34A" : "FF2563EB" }
+            };
+          } else {
+            cell.alignment = { horizontal: "left", vertical: "middle" };
+          }
+        });
+      });
+    }
+
     res.setHeader(
       "Content-Type",
       "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -17976,7 +17986,7 @@ async function computeWeekExclusions({ userId, yy, mm, daysInMonth, excludeWoLim
   });
   const attMap = {};
   for (const a of atts) {
-    attMap[String(a.date).slice(0, 10)] = String(a.status || '').toLowerCase();
+    attMap[String(a.date).slice(0, 10)] = resolveAttendanceStatusKey(a);
   }
 
   const paidLeaveSet = new Set();
@@ -43395,7 +43405,7 @@ router.get("/payroll/fnf/staff-details/:userId", async (req, res) => {
         where: { userId, date: { [Op.gte]: startOfMonth, [Op.lte]: finalWorkingDate } }
       });
       const attMap = {};
-      atts.forEach(a => { attMap[String(a.date).slice(0, 10)] = String(a.status).toLowerCase(); });
+      atts.forEach(a => { attMap[String(a.date).slice(0, 10)] = resolveAttendanceStatusKey(a); });
 
       for (let day = 1; day <= new Date(finalWorkingDate).getDate(); day++) {
         const dtKey = `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;

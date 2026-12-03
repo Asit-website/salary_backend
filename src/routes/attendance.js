@@ -803,12 +803,17 @@ router.get('/history', async (req, res) => {
       order: [['effectiveFrom', 'DESC']]
     });
     let holidaySet = new Set();
+    const holidayNameMap = new Map();
     if (holidayAsg) {
       const hTpl = await HolidayTemplate.findByPk(holidayAsg.holidayTemplateId, {
         include: [{ model: HolidayDate, as: 'holidays', where: { active: { [Op.ne]: false } }, required: false }]
       });
       if (hTpl?.holidays) {
-        hTpl.holidays.forEach(h => holidaySet.add(String(h.date)));
+        hTpl.holidays.forEach(h => {
+          const dKey = String(h.date);
+          holidaySet.add(dKey);
+          if (h.name) holidayNameMap.set(dKey, String(h.name));
+        });
       }
     }
 
@@ -1080,6 +1085,9 @@ router.get('/history', async (req, res) => {
       days.push({
         date: key,
         dayStatus,
+        isHoliday: Boolean(isRosterHoliday || isH),
+        holidayName: (isRosterHoliday || isH) ? (holidayNameMap.get(key) || 'Holiday') : null,
+        isWeeklyOff: Boolean(isRosterWO || isWO),
         workingSeconds,
         totalDurationSeconds,
         breakSeconds,
@@ -1373,6 +1381,7 @@ router.post('/punch-in', upload.single('photo'), async (req, res) => {
       ? await existing.update({
         punchedInAt: now,
         punchInPhotoUrl: photoUrl,
+        status: (existing.status && !['ABSENT', 'NA', ''].includes(String(existing.status).toUpperCase())) ? existing.status : 'PRESENT',
         orgAccountId: req.user.orgAccountId || (await User.findByPk(req.user.id))?.orgAccountId,
         latitude: lat,
         longitude: lng,
@@ -1383,6 +1392,7 @@ router.post('/punch-in', upload.single('photo'), async (req, res) => {
         date: key,
         punchedInAt: now,
         punchInPhotoUrl: photoUrl,
+        status: 'PRESENT',
         orgAccountId: req.user.orgAccountId || (await User.findByPk(req.user.id))?.orgAccountId,
         latitude: lat,
         longitude: lng,
