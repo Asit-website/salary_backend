@@ -4557,15 +4557,12 @@ router.get("/payroll/:cycleId/export", async (req, res) => {
       : getDefaultSalarySettings();
     const startOfMonth = `${cycle.monthKey}-01`;
     const endOfMonth = `${cycle.monthKey}-${String(daysInMonth).padStart(2, "0")}`;
-    const advancesInMonth = await StaffAdvance.findAll({
-      where: {
-        orgAccountId: orgId,
-        status: { [Op.ne]: "cancelled" },
-        advanceDate: {
-          [Op.between]: [startOfMonth, endOfMonth]
-        }
-      }
-    });
+    const { advancesInMonth, generatedMonths } = await loadSalaryRegisterAdvanceContext(
+      orgId,
+      cycle.monthKey,
+      startOfMonth,
+      endOfMonth,
+    );
     const advanceGivenMap = new Map();
     for (const adv of advancesInMonth) {
       const amt = Number(adv.amount || 0);
@@ -5047,15 +5044,12 @@ router.get("/payroll/monthly-summary-excel", async (req, res) => {
     const daysInMonth = new Date(year, month, 0).getDate();
     const startOfMonth = `${cycle.monthKey}-01`;
     const endOfMonth = `${cycle.monthKey}-${String(daysInMonth).padStart(2, "0")}`;
-    const advancesInMonth = await StaffAdvance.findAll({
-      where: {
-        orgAccountId: orgId,
-        status: { [Op.ne]: "cancelled" },
-        advanceDate: {
-          [Op.between]: [startOfMonth, endOfMonth]
-        }
-      }
-    });
+    const { advancesInMonth, generatedMonths } = await loadSalaryRegisterAdvanceContext(
+      orgId,
+      cycle.monthKey,
+      startOfMonth,
+      endOfMonth,
+    );
     const advanceGivenMap = new Map();
     for (const adv of advancesInMonth) {
       const amt = Number(adv.amount || 0);
@@ -5541,6 +5535,56 @@ async function buildSalaryRegisterOtMeta(
   return meta;
 }
 
+async function loadSalaryRegisterAdvanceContext(orgId, monthKey, startOfMonth, endOfMonth) {
+  const { StaffAdvance } = require("../models");
+  const { loadGeneratedPayrollMonths } = require("../services/staffAdvancePayroll");
+  const [advancesInMonth, generatedMonths] = await Promise.all([
+    StaffAdvance.findAll({
+      where: {
+        orgAccountId: orgId,
+        status: { [Op.ne]: "cancelled" },
+        advanceDate: { [Op.between]: [startOfMonth, endOfMonth] },
+      },
+    }),
+    loadGeneratedPayrollMonths(orgId),
+  ]);
+  return { advancesInMonth, generatedMonths };
+}
+
+function computeSalaryRegisterAdvanceCols(advancesInMonth, userId, monthKey, totalsObj, generatedMonths) {
+  const userAdvances = advancesInMonth.filter((a) => Number(a.staffId) === Number(userId));
+  if (userAdvances.length === 0) {
+    return { outstandingAdv: "", netPayWithAdv: "" };
+  }
+  const { computeStaffAdvancePayroll } = require("../services/staffAdvancePayroll");
+  let totalGiven = 0;
+  let totalDeductionForThisMonth = 0;
+  for (const adv of userAdvances) {
+    totalGiven += Number(adv.amount || 0);
+    let deductionForThisMonth = 0;
+    let deductionsList = adv.deductions;
+    while (typeof deductionsList === "string") {
+      try { deductionsList = JSON.parse(deductionsList); } catch (_) { break; }
+    }
+    if (Array.isArray(deductionsList) && deductionsList.length > 0) {
+      const scheduled = deductionsList.find((x) => x.month === monthKey);
+      if (scheduled) deductionForThisMonth = Number(scheduled.amount || 0);
+    } else if (adv.deductionMonth === monthKey) {
+      deductionForThisMonth = Number(adv.amount || 0);
+    }
+    totalDeductionForThisMonth += deductionForThisMonth;
+  }
+  let outstandingAdv = Number(totalsObj?.outstandingAdvance || 0);
+  if (outstandingAdv === 0 && generatedMonths) {
+    const computed = computeStaffAdvancePayroll(userAdvances, monthKey, generatedMonths);
+    if (Number(computed.totalOutstandingAdvance || 0) > 0) {
+      outstandingAdv = Number(computed.totalOutstandingAdvance);
+    }
+  }
+  const netPayWithAdv = Number(totalsObj?.netSalary || 0) + (totalGiven - totalDeductionForThisMonth);
+  return { outstandingAdv, netPayWithAdv };
+}
+
 // Export Salary Register as Excel (formatted)
 router.get("/payroll/:cycleId/salary-register-excel", async (req, res) => {
   try {
@@ -5594,15 +5638,12 @@ router.get("/payroll/:cycleId/salary-register-excel", async (req, res) => {
     const daysInMonth = new Date(year, month, 0).getDate();
     const startOfMonth = `${cycle.monthKey}-01`;
     const endOfMonth = `${cycle.monthKey}-${String(daysInMonth).padStart(2, "0")}`;
-    const advancesInMonth = await StaffAdvance.findAll({
-      where: {
-        orgAccountId: orgId,
-        status: { [Op.ne]: "cancelled" },
-        advanceDate: {
-          [Op.between]: [startOfMonth, endOfMonth]
-        }
-      }
-    });
+    const { advancesInMonth, generatedMonths } = await loadSalaryRegisterAdvanceContext(
+      orgId,
+      cycle.monthKey,
+      startOfMonth,
+      endOfMonth,
+    );
     const advanceGivenMap = new Map();
     for (const adv of advancesInMonth) {
       const amt = Number(adv.amount || 0);
@@ -5829,15 +5870,22 @@ router.get("/payroll/:cycleId/salary-register-excel", async (req, res) => {
       cols.findIndex((c) => c.key === "basicRate") + 1 || 12;
     const grossCol = cols.findIndex((c) => c.key === "grossPay") + 1;
     const totalDedCol = cols.findIndex((c) => c.key === "totalDeduction") + 1;
-    const eStart = basicRateCol;
-    const eEnd = grossCol > 0 ? grossCol - 1 : eStart + fdE.length + dI.length - 1;
+    const firstEarningIdx =
+      cols.findIndex(
+        (c) => String(c.key).startsWith("e_") || String(c.key).startsWith("i_"),
+      ) + 1;
+    const hasEarningCols = firstEarningIdx > 0 && (grossCol <= 0 || firstEarningIdx < grossCol);
+    const eStart = hasEarningCols ? firstEarningIdx : basicRateCol + 1;
+    const eEnd = hasEarningCols
+      ? (grossCol > 0 ? grossCol - 1 : eStart + fdE.length + dI.length - 1)
+      : eStart - 1;
     const dStart = grossCol > 0 ? grossCol + 1 : cols.findIndex((c) => String(c.key).startsWith("d_")) + 1;
     const dEnd = totalDedCol > 0 ? totalDedCol - 1 : dStart + fdD.length - 1;
 
     for (let c = 1; c < eStart; c++) {
       paintMergedHeader(4, c, cols[c - 1].header);
     }
-    if (eEnd >= eStart) {
+    if (hasEarningCols && eEnd >= eStart) {
       worksheet.mergeCells(4, eStart, 4, eEnd);
       const eH = worksheet.getCell(4, eStart);
       eH.value = "E A R N I N G S";
@@ -5998,6 +6046,14 @@ router.get("/payroll/:cycleId/salary-register-excel", async (req, res) => {
             : line.totals || {};
         const otMeta = salaryRegisterOtMeta.get(Number(line.userId)) || {};
 
+        const advCols = computeSalaryRegisterAdvanceCols(
+          advancesInMonth,
+          line.userId,
+          cycle.monthKey,
+          t,
+          generatedMonths,
+        );
+
         const rowData = {
           sl: sl++,
           name: u?.profile?.name || u?.phone || "",
@@ -6020,35 +6076,8 @@ router.get("/payroll/:cycleId/salary-register-excel", async (req, res) => {
           grossPay: Number(t.grossSalary || 0),
           totalDeduction: Number(t.totalDeductions || 0),
           netPay: Number(t.netSalary || 0),
-          outstandingAdv: advancesInMonth.some(a => a.staffId === line.userId)
-            ? Number(t.outstandingAdvance || 0)
-            : "",
-          netPayWithAdv: (() => {
-            const userAdvances = advancesInMonth.filter(a => a.staffId === line.userId);
-            if (userAdvances.length === 0) return "";
-            let totalGiven = 0;
-            let totalDeductionForThisMonth = 0;
-            for (const adv of userAdvances) {
-              totalGiven += Number(adv.amount || 0);
-              let deductionForThisMonth = 0;
-              let deductionsList = adv.deductions;
-              while (typeof deductionsList === "string") {
-                try { deductionsList = JSON.parse(deductionsList); } catch (e) { break; }
-              }
-              if (Array.isArray(deductionsList) && deductionsList.length > 0) {
-                const scheduled = deductionsList.find(x => x.month === cycle.monthKey);
-                if (scheduled) {
-                  deductionForThisMonth = Number(scheduled.amount || 0);
-                }
-              } else {
-                if (adv.deductionMonth === cycle.monthKey) {
-                  deductionForThisMonth = Number(adv.amount || 0);
-                }
-              }
-              totalDeductionForThisMonth += deductionForThisMonth;
-            }
-            return Number(t.netSalary || 0) + (totalGiven - totalDeductionForThisMonth);
-          })(),
+          outstandingAdv: advCols.outstandingAdv,
+          netPayWithAdv: advCols.netPayWithAdv,
           signature: line.paidAt
             ? new Date(line.paidAt).toLocaleDateString("en-IN", {
                 day: "2-digit",
@@ -6234,7 +6263,7 @@ router.get("/payroll/salary-register-template-wise-excel", async (req, res) => {
       SalaryTemplate,
     } = require("../models");
 
-    const { monthKey } = req.query;
+    const { monthKey, employeeIds } = req.query;
     if (!monthKey)
       return res
         .status(400)
@@ -6249,22 +6278,33 @@ router.get("/payroll/salary-register-template-wise-excel", async (req, res) => {
         message: "Payroll cycle not found for this month",
       });
 
+    let lineWhereClause = { cycleId: cycle.id };
+    if (employeeIds) {
+      const empIds = String(employeeIds)
+        .split(",")
+        .map((val) => parseInt(val.trim(), 10))
+        .filter((val) => !isNaN(val));
+      if (empIds.length > 0) lineWhereClause.userId = { [Op.in]: empIds };
+    }
+
     const [org, lines] = await Promise.all([
       OrgAccount.findByPk(orgId),
       PayrollLine.findAll({
-        where: { cycleId: cycle.id },
+        where: lineWhereClause,
         order: [["id", "ASC"]],
       }),
     ]);
 
     const userIds = [...new Set(lines.map((l) => l.userId))];
-    const users = await User.findAll({
-      where: { id: userIds },
-      include: [
-        { model: StaffProfile, as: "profile" },
-        { model: SalaryTemplate, as: "salaryTemplate" },
-      ],
-    });
+    const users = userIds.length
+      ? await User.findAll({
+          where: { id: userIds },
+          include: [
+            { model: StaffProfile, as: "profile" },
+            { model: SalaryTemplate, as: "salaryTemplate" },
+          ],
+        })
+      : [];
 
     const userMap = new Map(users.map((u) => [u.id, u]));
     const [year, month] = cycle.monthKey.split("-").map(Number);
@@ -6273,6 +6313,14 @@ router.get("/payroll/salary-register-template-wise-excel", async (req, res) => {
       year: "numeric",
     });
     const daysInMonth = new Date(year, month, 0).getDate();
+    const startOfMonth = `${cycle.monthKey}-01`;
+    const endOfMonth = `${cycle.monthKey}-${String(daysInMonth).padStart(2, "0")}`;
+    const { advancesInMonth, generatedMonths } = await loadSalaryRegisterAdvanceContext(
+      orgId,
+      cycle.monthKey,
+      startOfMonth,
+      endOfMonth,
+    );
     const salaryRegisterOtMeta = await buildSalaryRegisterOtMeta(
       userIds,
       cycle.monthKey,
@@ -6344,7 +6392,7 @@ router.get("/payroll/salary-register-template-wise-excel", async (req, res) => {
         const otMeta = salaryRegisterOtMeta.get(Number(line.userId)) || {};
         if (Number(otMeta.otPay || s.overtimePay))
           earningKeys.add("overtimePay");
-        earningKeys.add("fooding");
+        if (Number(otMeta.fooding || 0) > 0) earningKeys.add("fooding");
         if (Number(s.earlyOvertimePay)) earningKeys.add("earlyOvertimePay");
       });
 
@@ -6422,6 +6470,8 @@ router.get("/payroll/salary-register-template-wise-excel", async (req, res) => {
         ...fdD.map((d) => ({ header: d.label, key: `d_${d.key}`, width: 16 })),
         { header: "TOTAL DEDUCTION", key: "totalDeduction", width: 18 },
         { header: "NET PAY", key: "netPay", width: 15 },
+        { header: "OUTSTANDING ADV.", key: "outstandingAdv", width: 18 },
+        { header: "NET PAY WITH ADV.", key: "netPayWithAdv", width: 20 },
         { header: "SIGNATURE/DATE", key: "signature", width: 20 },
       ];
 
@@ -6519,6 +6569,8 @@ router.get("/payroll/salary-register-template-wise-excel", async (req, res) => {
         grossPay: 0,
         totalDeduction: 0,
         netPay: 0,
+        outstandingAdv: 0,
+        netPayWithAdv: 0,
         e: {},
         d: {},
         i: {},
@@ -6550,6 +6602,13 @@ router.get("/payroll/salary-register-template-wise-excel", async (req, res) => {
             ? JSON.parse(line.totals)
             : line.totals || {};
         const otMeta = salaryRegisterOtMeta.get(Number(line.userId)) || {};
+        const advCols = computeSalaryRegisterAdvanceCols(
+          advancesInMonth,
+          line.userId,
+          cycle.monthKey,
+          t,
+          generatedMonths,
+        );
 
         const rowData = {
           sl: sl++,
@@ -6573,6 +6632,8 @@ router.get("/payroll/salary-register-template-wise-excel", async (req, res) => {
           grossPay: Number(t.grossSalary || 0),
           totalDeduction: Number(t.totalDeductions || 0),
           netPay: Number(t.netSalary || 0),
+          outstandingAdv: advCols.outstandingAdv,
+          netPayWithAdv: advCols.netPayWithAdv,
           signature: line.paidAt
             ? new Date(line.paidAt).toLocaleDateString("en-IN", {
                 day: "2-digit",
@@ -6621,9 +6682,15 @@ router.get("/payroll/salary-register-template-wise-excel", async (req, res) => {
         totals.grossPay += rowData.grossPay;
         totals.totalDeduction += rowData.totalDeduction;
         totals.netPay += rowData.netPay;
+        if (typeof rowData.outstandingAdv === "number") {
+          totals.outstandingAdv += rowData.outstandingAdv;
+        }
+        if (typeof rowData.netPayWithAdv === "number") {
+          totals.netPayWithAdv += rowData.netPayWithAdv;
+        }
 
         const row = worksheet.addRow(rowData);
-        row.eachCell((cell, colNumber) => {
+        row.eachCell({ includeEmpty: true }, (cell, colNumber) => {
           cell.border = {
             top: { style: "thin" },
             left: { style: "thin" },
@@ -6650,6 +6717,8 @@ router.get("/payroll/salary-register-template-wise-excel", async (req, res) => {
         grossPay: totals.grossPay,
         totalDeduction: totals.totalDeduction,
         netPay: totals.netPay,
+        outstandingAdv: totals.outstandingAdv > 0 ? totals.outstandingAdv : "",
+        netPayWithAdv: totals.netPayWithAdv > 0 ? totals.netPayWithAdv : "",
       };
       fdE.forEach((dk) => {
         totalRowData[`e_${dk.key}`] = totals.e[dk.key];
@@ -6663,7 +6732,7 @@ router.get("/payroll/salary-register-template-wise-excel", async (req, res) => {
 
       const totalRow = worksheet.addRow(totalRowData);
       totalRow.font = { bold: true };
-      totalRow.eachCell((cell) => {
+      totalRow.eachCell({ includeEmpty: true }, (cell) => {
         cell.fill = {
           type: "pattern",
           pattern: "solid",
@@ -6693,6 +6762,152 @@ router.get("/payroll/salary-register-template-wise-excel", async (req, res) => {
   } catch (e) {
     console.error("Salary Register Template-wise Excel error:", e);
     return res.status(500).json({ success: false, message: "Export failed" });
+  }
+});
+
+async function sendSalaryRegisterPdfResponse(req, res, cycle, orgId) {
+  const {
+    PayrollLine,
+    User,
+    StaffProfile,
+    OrgAccount,
+    OrgBusinessInfo,
+    StaffAdvance,
+    SalaryTemplate,
+  } = require("../models");
+  const { generateSalaryRegisterPDF } = require("../services/salaryRegisterPdfService");
+
+  const { groupBy, employeeIds } = req.query;
+  const effectiveGroupBy = groupBy || "department";
+
+  let lineWhereClause = { cycleId: cycle.id };
+  if (employeeIds) {
+    const empIds = String(employeeIds)
+      .split(",")
+      .map((val) => parseInt(val.trim(), 10))
+      .filter((val) => !isNaN(val));
+    if (empIds.length > 0) lineWhereClause.userId = { [Op.in]: empIds };
+  }
+
+  const [org, bizInfo, lines] = await Promise.all([
+    OrgAccount.findByPk(orgId),
+    OrgBusinessInfo ? OrgBusinessInfo.findOne({ where: { orgAccountId: orgId } }) : null,
+    PayrollLine.findAll({ where: lineWhereClause, order: [["id", "ASC"]] }),
+  ]);
+
+  const userIds = [...new Set(lines.map((l) => l.userId))];
+  const users = userIds.length
+    ? await User.findAll({
+        where: { id: userIds },
+        include: [
+          { model: StaffProfile, as: "profile" },
+          { model: SalaryTemplate, as: "salaryTemplate" },
+        ],
+      })
+    : [];
+
+  const userMap = new Map(users.map((u) => [u.id, u]));
+  const [year, month] = cycle.monthKey.split("-").map(Number);
+  const monthName = new Date(year, month - 1, 1).toLocaleString("en-IN", {
+    month: "long",
+    year: "numeric",
+  });
+  const daysInMonth = new Date(year, month, 0).getDate();
+  const startOfMonth = `${cycle.monthKey}-01`;
+  const endOfMonth = `${cycle.monthKey}-${String(daysInMonth).padStart(2, "0")}`;
+
+  const { advancesInMonth, generatedMonths } = await loadSalaryRegisterAdvanceContext(
+    orgId,
+    cycle.monthKey,
+    startOfMonth,
+    endOfMonth,
+  );
+
+  const otMetaMap = await buildSalaryRegisterOtMeta(
+    userIds,
+    cycle.monthKey,
+    org,
+    daysInMonth,
+  );
+
+  const pdfBuffer = await generateSalaryRegisterPDF({
+    org,
+    bizInfo,
+    cycle,
+    monthName,
+    groupBy: effectiveGroupBy,
+    lines,
+    userMap,
+    advancesInMonth,
+    generatedMonths,
+    otMetaMap,
+  });
+
+  const fileSuffix =
+    effectiveGroupBy === "template"
+      ? "Template-Wise"
+      : effectiveGroupBy === "designation"
+        ? "Designation-Wise"
+        : "Department-Wise";
+
+  res.setHeader("Content-Type", "application/pdf");
+  res.setHeader(
+    "Content-Disposition",
+    `attachment; filename=Salary-Register-${fileSuffix}-${cycle.monthKey}.pdf`,
+  );
+  return res.end(Buffer.from(pdfBuffer));
+}
+
+// Export Salary Register as PDF by Month (Designation / Department / Salary Template wise)
+router.get("/payroll/salary-register-pdf-by-month", async (req, res) => {
+  try {
+    const orgId = requireOrg(req, res);
+    if (!orgId) return;
+    const { PayrollCycle } = require("../models");
+    const { monthKey } = req.query;
+    if (!monthKey) {
+      return res.status(400).json({ success: false, message: "monthKey is required" });
+    }
+    const cycle = await PayrollCycle.findOne({
+      where: { monthKey, orgAccountId: orgId },
+    });
+    if (!cycle) {
+      return res.status(404).json({
+        success: false,
+        message: "Payroll cycle not found for this month",
+      });
+    }
+    return await sendSalaryRegisterPdfResponse(req, res, cycle, orgId);
+  } catch (e) {
+    console.error("Salary Register PDF by month error:", e);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to export Salary Register PDF",
+      error: e.message,
+    });
+  }
+});
+
+// Export Salary Register as PDF by Cycle ID
+router.get("/payroll/:cycleId/salary-register-pdf", async (req, res) => {
+  try {
+    const orgId = requireOrg(req, res);
+    if (!orgId) return;
+    const { PayrollCycle } = require("../models");
+    const cycle = await PayrollCycle.findOne({
+      where: { id: Number(req.params.cycleId), orgAccountId: orgId },
+    });
+    if (!cycle) {
+      return res.status(404).json({ success: false, message: "Cycle not found" });
+    }
+    return await sendSalaryRegisterPdfResponse(req, res, cycle, orgId);
+  } catch (e) {
+    console.error("Salary Register PDF error:", e);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to export Salary Register PDF",
+      error: e.message,
+    });
   }
 });
 
