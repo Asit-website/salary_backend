@@ -20,6 +20,61 @@ function resolveAttendanceStatusKey(att) {
   return st;
 }
 
+/**
+ * Normalize an attendanceSummary object while preserving an explicitly saved `absent` count.
+ * Only falls back to residual days when `absent` was never stored (e.g., legacy payroll lines).
+ */
+function normalizeAttendanceSummaryData(summary, { year, month, daysInMonth } = {}) {
+  const s = summary && typeof summary === "object" ? summary : {};
+  const present = Number(s.present || 0);
+  const half = Number(s.half || 0);
+  const paidLeave = Number(s.paidLeave || 0);
+  const unpaidLeave = Number(s.unpaidLeave || 0);
+  const leave = Number(s.leave != null ? s.leave : paidLeave + unpaidLeave);
+  const weeklyOff = Number(s.weeklyOff || 0);
+  const holidays = Number(s.holidays || 0);
+
+  const hasExplicitAbsent =
+    s.absent !== undefined &&
+    s.absent !== null &&
+    s.absent !== "" &&
+    Number.isFinite(Number(s.absent));
+  const existingAbsent = hasExplicitAbsent ? Math.max(0, Number(s.absent)) : 0;
+
+  let absent = existingAbsent;
+  if (!hasExplicitAbsent) {
+    const dim = Number(daysInMonth || 0);
+    const classifiedDays =
+      present + half + leave + weeklyOff + holidays + existingAbsent;
+    const now = new Date();
+    const isCurrentMonth =
+      Number(year) === now.getFullYear() &&
+      Number(month) === now.getMonth() + 1;
+    const referenceDays =
+      isCurrentMonth && classifiedDays > 0 && classifiedDays < dim
+        ? classifiedDays
+        : dim;
+    if (referenceDays > 0) {
+      absent = Math.max(
+        0,
+        referenceDays - (present + half + leave + weeklyOff + holidays),
+      );
+    }
+  }
+
+  return {
+    ...s,
+    present,
+    half,
+    paidLeave,
+    unpaidLeave,
+    leave,
+    weeklyOff,
+    holidays,
+    absent,
+  };
+}
+
 function getCellValue(cell) {
   if (!cell || cell.value === null || cell.value === undefined) return null;
   const val = cell.value;
@@ -4611,47 +4666,8 @@ router.get("/payroll/:cycleId/export", async (req, res) => {
       }
     };
 
-    const normalizeAttendanceSummary = (summary, daysInMonth) => {
-      const s = summary && typeof summary === "object" ? summary : {};
-      const present = Number(s.present || 0);
-      const half = Number(s.half || 0);
-      const paidLeave = Number(s.paidLeave || 0);
-      const unpaidLeave = Number(s.unpaidLeave || 0);
-      const leave = Number(s.leave != null ? s.leave : paidLeave + unpaidLeave);
-      const weeklyOff = Number(s.weeklyOff || 0);
-      const holidays = Number(s.holidays || 0);
-      const existingAbsent = Number(s.absent || 0);
-      const classifiedDays =
-        present + half + leave + weeklyOff + holidays + existingAbsent;
-      const now = new Date();
-      const isCurrentMonth =
-        Number(year) === now.getFullYear() &&
-        Number(month) === now.getMonth() + 1;
-      const referenceDays =
-        isCurrentMonth && classifiedDays > 0 && classifiedDays < daysInMonth
-          ? classifiedDays
-          : daysInMonth;
-      const absent =
-        referenceDays > 0
-          ? Math.max(
-              0,
-              referenceDays - (present + half + leave + weeklyOff + holidays),
-            )
-          : existingAbsent;
-
-      return {
-        ...s,
-        present,
-        half,
-        paidLeave,
-        unpaidLeave,
-        leave,
-        weeklyOff,
-        holidays,
-        absent,
-        payableDays: s.payableDays,
-      };
-    };
+    const normalizeAttendanceSummary = (summary, daysInMonth) =>
+      normalizeAttendanceSummaryData(summary, { year, month, daysInMonth });
 
     const earningsKeys = new Set();
     const incentivesKeys = new Set();
@@ -6950,7 +6966,6 @@ router.put("/payroll/:cycleId/line/:lineId", async (req, res) => {
     const next = {};
 
     const normalizeAttendanceSummary = (summary, monthKey) => {
-      const s = summary && typeof summary === "object" ? summary : {};
       const [y, m] = String(monthKey || "")
         .split("-")
         .map(Number);
@@ -6958,45 +6973,11 @@ router.put("/payroll/:cycleId/line/:lineId", async (req, res) => {
         Number.isFinite(y) && Number.isFinite(m) && m >= 1 && m <= 12
           ? new Date(y, m, 0).getDate()
           : 0;
-      const present = Number(s.present || 0);
-      const half = Number(s.half || 0);
-      const paidLeave = Number(s.paidLeave || 0);
-      const unpaidLeave = Number(s.unpaidLeave || 0);
-      const leave = Number(s.leave != null ? s.leave : paidLeave + unpaidLeave);
-      const weeklyOff = Number(s.weeklyOff || 0);
-      const holidays = Number(s.holidays || 0);
-      const existingAbsent = Number(s.absent || 0);
-      const classifiedDays =
-        present + half + leave + weeklyOff + holidays + existingAbsent;
-      const now = new Date();
-      const isCurrentMonth =
-        Number.isFinite(y) &&
-        Number.isFinite(m) &&
-        y === now.getFullYear() &&
-        m === now.getMonth() + 1;
-      const referenceDays =
-        isCurrentMonth && classifiedDays > 0 && classifiedDays < daysInMonth
-          ? classifiedDays
-          : daysInMonth;
-      const absent =
-        referenceDays > 0
-          ? Math.max(
-              0,
-              referenceDays - (present + half + leave + weeklyOff + holidays),
-            )
-          : existingAbsent;
-
-      return {
-        ...s,
-        present,
-        half,
-        paidLeave,
-        unpaidLeave,
-        leave,
-        weeklyOff,
-        holidays,
-        absent,
-      };
+      return normalizeAttendanceSummaryData(summary, {
+        year: y,
+        month: m,
+        daysInMonth,
+      });
     };
 
     if (payload.earnings && typeof payload.earnings === "object")
@@ -45711,6 +45692,207 @@ router.get("/reports/staff-login-logout", async (req, res) => {
   } catch (e) {
     console.error("Failed to fetch staff login/logout report:", e);
     return res.status(500).json({ success: false, message: e.message });
+  }
+});
+
+const AUDIT_CATEGORY_RULES = [
+  {
+    key: "rules",
+    label: "Automation & Rules",
+    prefixes: [
+      "AUTOMATION_RULE_",
+      "HOLIDAY_WORK_PAY_",
+      "OVERTIME_RULE_",
+      "EARLY_OVERTIME_RULE_",
+      "EARLY_EXIT_RULE_",
+      "BREAK_RULE_",
+      "LATE_PUNCHIN_RULE_",
+    ],
+  },
+  {
+    key: "attendance",
+    label: "Attendance & Punches",
+    prefixes: ["ATTENDANCE_"],
+  },
+  {
+    key: "payroll",
+    label: "Payroll & Salary",
+    prefixes: ["PAYROLL_", "SALARY_"],
+  },
+  {
+    key: "templates",
+    label: "Templates & Geofence",
+    prefixes: ["WEEKLY_OFF_", "LEAVE_", "HOLIDAYS_", "SHIFT_", "GEOFENCE_"],
+  },
+  {
+    key: "auth",
+    label: "Auth & Security",
+    prefixes: [
+      "LOGIN_",
+      "LOGOUT_",
+      "PASSWORD_",
+      "SESSION_",
+      "ACCOUNT_SWITCH",
+      "ORGANIZATION_CREATE",
+      "ORG_DEFAULT_PASSWORD_",
+      "STAFF_PASSWORD_",
+      "DEVICE_",
+      "SECURITY_",
+    ],
+  },
+];
+
+function classifyAuditAction(action) {
+  const act = String(action || "").toUpperCase();
+  for (const rule of AUDIT_CATEGORY_RULES) {
+    if (rule.prefixes.some((p) => act.startsWith(p))) {
+      return { key: rule.key, label: rule.label };
+    }
+  }
+  return { key: "other", label: "Other" };
+}
+
+function formatAuditActionLabel(action) {
+  return String(action || "")
+    .toLowerCase()
+    .split("_")
+    .filter(Boolean)
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+    .join(" ");
+}
+
+// Get organization-scoped Audit Logs (with category filtering, search, date range & pagination)
+router.get("/audit-logs", async (req, res) => {
+  try {
+    const orgId = requireOrg(req, res);
+    if (!orgId) return;
+
+    const { AuditLog, User, StaffProfile } = require("../models");
+    const { category = "all", action, search, startDate, endDate } = req.query;
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 25));
+
+    const baseWhere = { orgAccountId: orgId };
+    if (startDate || endDate) {
+      baseWhere.createdAt = {};
+      if (startDate) {
+        const s = new Date(startDate);
+        s.setHours(0, 0, 0, 0);
+        baseWhere.createdAt[Op.gte] = s;
+      }
+      if (endDate) {
+        const e = new Date(endDate);
+        e.setHours(23, 59, 59, 999);
+        baseWhere.createdAt[Op.lte] = e;
+      }
+    }
+
+    const q = String(search || "").trim();
+    if (q) {
+      baseWhere[Op.or] = [
+        { action: { [Op.like]: `%${q}%` } },
+        { remarks: { [Op.like]: `%${q}%` } },
+        { performedBy: { [Op.like]: `%${q}%` } },
+        { userPhone: { [Op.like]: `%${q}%` } },
+        { ipAddress: { [Op.like]: `%${q}%` } },
+      ];
+    }
+
+    // Fetch distinct actions present in org matching base filters to compute category counts & filter options accurately
+    const allBaseRows = await AuditLog.findAll({
+      where: baseWhere,
+      attributes: ["id", "action"],
+      raw: true,
+    });
+
+    const counts = { all: allBaseRows.length, auth: 0, attendance: 0, payroll: 0, templates: 0, rules: 0, other: 0 };
+    const actionsInSelectedCategory = new Set();
+    const matchingActionNamesForCategory = new Set();
+
+    for (const r of allBaseRows) {
+      const cat = classifyAuditAction(r.action);
+      counts[cat.key] = (counts[cat.key] || 0) + 1;
+      if (category === "all" || category === cat.key) {
+        actionsInSelectedCategory.add(r.action);
+        matchingActionNamesForCategory.add(r.action);
+      }
+    }
+
+    const finalWhere = { ...baseWhere };
+    if (action) {
+      finalWhere.action = String(action);
+    } else if (category && category !== "all") {
+      const matchedActions = Array.from(matchingActionNamesForCategory);
+      if (matchedActions.length === 0) {
+        return res.json({
+          success: true,
+          logs: [],
+          counts,
+          availableActions: [],
+          pagination: { page, limit, total: 0 },
+        });
+      }
+      finalWhere.action = { [Op.in]: matchedActions };
+    }
+
+    const { count, rows } = await AuditLog.findAndCountAll({
+      where: finalWhere,
+      order: [["createdAt", "DESC"], ["id", "DESC"]],
+      limit,
+      offset: (page - 1) * limit,
+      raw: true,
+    });
+
+    const userIds = [...new Set(rows.map((r) => r.userId).filter(Boolean))];
+    const userNameMap = new Map();
+    if (userIds.length > 0) {
+      const users = await User.findAll({
+        where: { id: { [Op.in]: userIds } },
+        include: [{ model: StaffProfile, as: "profile", attributes: ["name"] }],
+        attributes: ["id", "phone", "role"],
+      });
+      for (const u of users) {
+        const displayName = u.profile?.name || u.phone || `User #${u.id}`;
+        userNameMap.set(Number(u.id), { name: displayName, phone: u.phone, role: u.role });
+      }
+    }
+
+    const formattedLogs = rows.map((row) => {
+      const cat = classifyAuditAction(row.action);
+      let parsedDetails = row.details;
+      if (typeof parsedDetails === "string") {
+        try { parsedDetails = JSON.parse(parsedDetails); } catch (_) {}
+      }
+      const userMeta = row.userId ? userNameMap.get(Number(row.userId)) : null;
+      return {
+        id: row.id,
+        userId: row.userId,
+        userPhone: row.userPhone || userMeta?.phone || null,
+        userName: userMeta?.name || null,
+        userRole: userMeta?.role || null,
+        orgAccountId: row.orgAccountId,
+        ipAddress: row.ipAddress || "-",
+        action: row.action,
+        actionLabel: formatAuditActionLabel(row.action),
+        category: cat.key,
+        categoryLabel: cat.label,
+        performedBy: row.performedBy || userMeta?.name || "System",
+        details: parsedDetails || null,
+        remarks: row.remarks || "-",
+        createdAt: row.createdAt,
+      };
+    });
+
+    return res.json({
+      success: true,
+      logs: formattedLogs,
+      counts,
+      availableActions: Array.from(actionsInSelectedCategory).sort(),
+      pagination: { page, limit, total: count },
+    });
+  } catch (e) {
+    console.error("Failed to fetch org audit logs:", e);
+    return res.status(500).json({ success: false, message: "Failed to fetch audit logs" });
   }
 });
 
