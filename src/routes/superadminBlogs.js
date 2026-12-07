@@ -396,14 +396,14 @@ router.put('/blogs/:id', authRequired, requireRole(['superadmin', 'superadmin_st
     if (req.files && req.files.thumbnail_image && req.files.thumbnail_image[0]) {
       blog.thumbnailImage = `/uploads/blogs/${req.files.thumbnail_image[0].filename}`;
     } else if (existingThumbnailUrl !== undefined) {
-      blog.thumbnailImage = existingThumbnailUrl;
+      blog.thumbnailImage = existingThumbnailUrl || null;
     }
 
     // Update detail image if new file provided
     if (req.files && req.files.detail_image && req.files.detail_image[0]) {
       blog.detailImage = `/uploads/blogs/${req.files.detail_image[0].filename}`;
     } else if (existingDetailUrl !== undefined) {
-      blog.detailImage = existingDetailUrl;
+      blog.detailImage = existingDetailUrl || null;
     }
 
     await blog.save();
