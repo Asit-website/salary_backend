@@ -16484,6 +16484,12 @@ router.post(
           .status(404)
           .json({ success: false, message: "Staff not found" });
 
+      const { validateExpenseBackdate } = require("../utils/expenseBackdateHelper");
+      const backdateCheck = await validateExpenseBackdate(id, expenseDate || todayKey());
+      if (!backdateCheck.allowed) {
+        return res.status(400).json({ success: false, message: backdateCheck.message });
+      }
+
       let itemsArray = null;
       let amt = 0;
       let attachmentUrl = null;
@@ -16681,6 +16687,18 @@ router.put(
         return res
           .status(404)
           .json({ success: false, message: "Claim not found" });
+
+      if (expenseDate) {
+        const { normalizeDateKey, validateExpenseBackdate } = require("../utils/expenseBackdateHelper");
+        const nextDateKey = normalizeDateKey(expenseDate);
+        const prevDateKey = normalizeDateKey(row.expenseDate);
+        if (nextDateKey && nextDateKey !== prevDateKey) {
+          const backdateCheck = await validateExpenseBackdate(row.userId, nextDateKey);
+          if (!backdateCheck.allowed) {
+            return res.status(400).json({ success: false, message: backdateCheck.message });
+          }
+        }
+      }
 
       let itemsArray = null;
       let amt = 0;
@@ -21242,6 +21260,85 @@ router.post("/settings/qr-punch/staff/update", async (req, res) => {
     return res
       .status(500)
       .json({ success: false, message: "Failed to update restrictions" });
+  }
+});
+
+// Staff-wise Expense Backdate Days settings (org-scoped)
+router.get("/settings/expense-backdate/staff", async (req, res) => {
+  try {
+    const orgId = requireOrg(req, res);
+    if (!orgId) return;
+    const { getIstTodayKey, computeExpenseBackdatePolicy } = require("../utils/expenseBackdateHelper");
+    const today = getIstTodayKey();
+
+    const staff = await User.findAll({
+      where: { orgAccountId: orgId, role: { [Op.in]: ["staff", "admin"] } },
+      attributes: ["id", "phone", "expenseBackdateDays"],
+      include: [{ model: StaffProfile, as: "profile", attributes: ["name", "department", "staffId"] }],
+    });
+
+    const data = staff
+      .map((s) => {
+        const policy = computeExpenseBackdatePolicy(s.expenseBackdateDays, today);
+        return {
+          id: s.id,
+          name: s.profile?.name || s.phone || `Staff #${s.id}`,
+          phone: s.phone,
+          department: s.profile?.department || "-",
+          staffId: s.profile?.staffId || null,
+          expenseBackdateDays: policy.limitDays,
+          minAllowedDate: policy.minAllowedDate,
+        };
+      })
+      .sort((a, b) => a.name.localeCompare(b.name));
+
+    return res.json({ success: true, today, staff: data });
+  } catch (e) {
+    console.error("Error loading expense backdate settings:", e);
+    return res
+      .status(500)
+      .json({ success: false, message: "Failed to load expense backdate settings" });
+  }
+});
+
+router.post("/settings/expense-backdate/staff/update", async (req, res) => {
+  try {
+    const orgId = requireOrg(req, res);
+    if (!orgId) return;
+    const { userIds, days } = req.body || {};
+    if (!Array.isArray(userIds) || userIds.length === 0) {
+      return res
+        .status(400)
+        .json({ success: false, message: "userIds array required" });
+    }
+
+    let nextDays = null;
+    if (days !== null && days !== undefined && days !== "" && Number(days) !== 0) {
+      const parsed = Math.floor(Number(days));
+      if (!Number.isFinite(parsed) || parsed < 1 || parsed > 3650) {
+        return res
+          .status(400)
+          .json({ success: false, message: "Days must be a positive number between 1 and 3650" });
+      }
+      nextDays = parsed;
+    }
+
+    await User.update(
+      { expenseBackdateDays: nextDays },
+      { where: { id: userIds, orgAccountId: orgId } },
+    );
+
+    return res.json({
+      success: true,
+      message: nextDays
+        ? `Updated expense backdate limit to ${nextDays} day(s) for ${userIds.length} staff`
+        : `Cleared expense backdate limit (Unlimited) for ${userIds.length} staff`,
+    });
+  } catch (e) {
+    console.error("Error updating expense backdate settings:", e);
+    return res
+      .status(500)
+      .json({ success: false, message: "Failed to update expense backdate settings" });
   }
 });
 

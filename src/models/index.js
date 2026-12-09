@@ -1140,6 +1140,11 @@ async function runAggressiveSchemaFix() {
     } catch (e) {}
 
     try {
+      await sequelize.query(`ALTER TABLE users ADD COLUMN expense_backdate_days INT NULL DEFAULT NULL`);
+      console.log('[DB FIX] Successfully added column expense_backdate_days to users');
+    } catch (e) {}
+
+    try {
       await sequelize.query(`ALTER TABLE pms_kra_templates ADD COLUMN effective_from DATE NULL`);
       console.log('[DB FIX] Successfully added column effective_from to pms_kra_templates');
     } catch (e) {}

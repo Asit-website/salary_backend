@@ -637,11 +637,15 @@ router.get('/payroll-status', async (req, res) => {
 router.get('/expenses', async (req, res) => {
   try {
     const userId = req.user.id;
-    const claims = await ExpenseClaim.findAll({
-      where: { userId },
-      order: [['createdAt', 'DESC']]
-    });
-    return res.json({ success: true, claims });
+    const { getStaffExpenseBackdatePolicy } = require('../utils/expenseBackdateHelper');
+    const [claims, expenseBackdatePolicy] = await Promise.all([
+      ExpenseClaim.findAll({
+        where: { userId },
+        order: [['createdAt', 'DESC']]
+      }),
+      getStaffExpenseBackdatePolicy(userId)
+    ]);
+    return res.json({ success: true, claims, expenseBackdatePolicy });
   } catch (e) {
     console.error('List my expenses error:', e);
     return res.status(500).json({ success: false, message: 'Failed to fetch expense claims' });
@@ -653,6 +657,12 @@ router.post('/expenses', upload.any(), async (req, res) => {
   try {
     const userId = req.user.id;
     const { expenseType, expenseDate, billNumber, amount, description, travelFrom, travelTo, mode } = req.body || {};
+    const { getIstTodayKey, validateExpenseBackdate } = require('../utils/expenseBackdateHelper');
+    const targetExpenseDate = expenseDate || getIstTodayKey();
+    const backdateCheck = await validateExpenseBackdate(userId, targetExpenseDate);
+    if (!backdateCheck.allowed) {
+      return res.status(400).json({ success: false, message: backdateCheck.message });
+    }
 
     let itemsArray = null;
     let amt = 0;
@@ -752,6 +762,17 @@ router.put('/expenses/:id', upload.any(), async (req, res) => {
     }
 
     const { expenseType, expenseDate, billNumber, amount, description, travelFrom, travelTo, mode } = req.body || {};
+    if (expenseDate) {
+      const { normalizeDateKey, validateExpenseBackdate } = require('../utils/expenseBackdateHelper');
+      const nextDateKey = normalizeDateKey(expenseDate);
+      const prevDateKey = normalizeDateKey(row.expenseDate);
+      if (nextDateKey && nextDateKey !== prevDateKey) {
+        const backdateCheck = await validateExpenseBackdate(userId, nextDateKey);
+        if (!backdateCheck.allowed) {
+          return res.status(400).json({ success: false, message: backdateCheck.message });
+        }
+      }
+    }
 
     let itemsArray = null;
     let amt = 0;

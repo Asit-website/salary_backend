@@ -176,6 +176,12 @@ module.exports = (sequelize) => {
         defaultValue: true,
         field: 'qr_punch_enabled'
       },
+      expenseBackdateDays: {
+        type: DataTypes.INTEGER,
+        allowNull: true,
+        defaultValue: null,
+        field: 'expense_backdate_days'
+      },
       failedLoginAttempts: {
         type: DataTypes.INTEGER,
         allowNull: false,
