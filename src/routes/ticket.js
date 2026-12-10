@@ -3,6 +3,7 @@ const { Ticket, TicketHistory, User, StaffProfile } = require('../models');
 const { Op } = require('sequelize');
 const { authRequired } = require('../middleware/auth');
 const { tenantEnforce } = require('../middleware/tenant');
+const { upload } = require('../upload');
 
 const router = express.Router();
 
@@ -53,24 +54,69 @@ router.get('/my', async (req, res) => {
     }
 });
 
+function cleanDueDate(raw) {
+    if (!raw) return null;
+    const s = String(raw).trim();
+    if (!s || s === 'null' || s === 'undefined') return null;
+    return s.slice(0, 10);
+}
+
+function cleanPriority(raw) {
+    const p = String(raw || 'MEDIUM').toUpperCase();
+    return ['LOW', 'MEDIUM', 'HIGH'].includes(p) ? p : 'MEDIUM';
+}
+
 // Create ticket
-router.post('/', async (req, res) => {
+router.post('/', upload.single('attachment'), async (req, res) => {
     try {
-        const { allocatedTo, title, description, priority, dueDate } = req.body;
-        const ticket = await Ticket.create({
+        const { allocatedTo, title, description, priority, dueDate, ticketId } = req.body || {};
+        const cleanTitle = title ? String(title).trim() : '';
+        const assigneeId = Number(allocatedTo);
+
+        if (!cleanTitle || !Number.isFinite(assigneeId) || assigneeId <= 0) {
+            return res.status(400).json({ success: false, message: 'Title and Assignee are required' });
+        }
+
+        const finalTicketId = ticketId && String(ticketId).trim()
+            ? String(ticketId).trim()
+            : 'TKT-' + Date.now();
+
+        const existing = await Ticket.findOne({ where: { ticketId: finalTicketId } });
+        if (existing) {
+            return res.status(400).json({ success: false, message: 'Ticket ID must be unique' });
+        }
+
+        const ticketData = {
             orgAccountId: req.tenantOrgAccountId,
             allocatedBy: req.user.id,
-            allocatedTo,
-            title,
-            description,
-            priority,
-            dueDate,
+            allocatedTo: assigneeId,
+            title: cleanTitle,
+            ticketId: finalTicketId,
+            description: description ? String(description).trim() : '',
+            priority: cleanPriority(priority),
+            dueDate: cleanDueDate(dueDate),
             status: 'SCHEDULE',
-            updatedBy: req.user.id // Initial creator is the first updater
+            updatedBy: req.user.id
+        };
+
+        if (req.file) {
+            ticketData.attachment = '/uploads/' + req.file.filename;
+        }
+
+        const ticket = await Ticket.create(ticketData);
+
+        await TicketHistory.create({
+            ticketId: ticket.id,
+            updatedById: req.user.id,
+            oldStatus: 'NONE',
+            newStatus: 'SCHEDULE',
+            remarks: 'Ticket created via app'
         });
+
         res.status(201).json(ticket);
     } catch (error) {
-        res.status(500).json({ message: error.message });
+        console.error('Create ticket error:', error);
+        res.status(500).json({ success: false, message: error.message });
     }
 });
 
@@ -106,7 +152,7 @@ router.patch('/:id/status', async (req, res) => {
 });
 
 // Update ticket details (creator only)
-router.patch('/:id', async (req, res) => {
+router.patch('/:id', upload.single('attachment'), async (req, res) => {
     try {
         const ticket = await Ticket.findOne({
             where: {
@@ -116,23 +162,42 @@ router.patch('/:id', async (req, res) => {
             }
         });
 
-        if (!ticket) return res.status(404).json({ message: 'Ticket not found or unauthorized' });
+        if (!ticket) return res.status(404).json({ success: false, message: 'Ticket not found or unauthorized' });
 
         if (ticket.isClosed) {
-            return res.status(403).json({ message: 'Ticket is closed and cannot be edited' });
+            return res.status(403).json({ success: false, message: 'Ticket is closed and cannot be edited' });
         }
 
-        const { title, description, priority, dueDate, allocatedTo } = req.body;
+        const { title, description, priority, dueDate, allocatedTo, ticketId } = req.body || {};
         const oldStatus = ticket.status;
+        const cleanTitle = title ? String(title).trim() : ticket.title;
+        const assigneeId = allocatedTo ? Number(allocatedTo) : ticket.allocatedTo;
 
-        await ticket.update({
-            title,
-            description,
-            priority,
-            dueDate,
-            allocatedTo,
+        let nextTicketId = ticket.ticketId;
+        if (ticketId && String(ticketId).trim() && String(ticketId).trim() !== ticket.ticketId) {
+            nextTicketId = String(ticketId).trim();
+            const existing = await Ticket.findOne({
+                where: { ticketId: nextTicketId, id: { [Op.ne]: ticket.id } }
+            });
+            if (existing) {
+                return res.status(400).json({ success: false, message: 'Ticket ID must be unique' });
+            }
+        }
+
+        const updateData = {
+            title: cleanTitle,
+            ticketId: nextTicketId,
+            description: description !== undefined ? String(description).trim() : ticket.description,
+            priority: priority ? cleanPriority(priority) : ticket.priority,
+            dueDate: dueDate !== undefined ? cleanDueDate(dueDate) : ticket.dueDate,
+            allocatedTo: Number.isFinite(assigneeId) && assigneeId > 0 ? assigneeId : ticket.allocatedTo,
             updatedBy: req.user.id
-        });
+        };
+        if (req.file) {
+            updateData.attachment = '/uploads/' + req.file.filename;
+        }
+
+        await ticket.update(updateData);
 
         await TicketHistory.create({
             ticketId: ticket.id,
