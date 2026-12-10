@@ -266,12 +266,12 @@ async function generateExpenseClaimPDF(claimId, requestedUserId = null, orgAccou
 
     return `
       <tr>
-        <td style="text-align: center; width: 40px; padding: 10px 8px; border-bottom: 1px solid #E5E7EB; font-size: 12px; color: #4B5563;">${idx + 1}</td>
-        <td style="padding: 10px 12px; border-bottom: 1px solid #E5E7EB; font-size: 12px; font-weight: 600; color: #111827;">${it.expenseType || claim.expenseType || 'General'}</td>
-        <td style="padding: 10px 12px; border-bottom: 1px solid #E5E7EB; font-size: 12px; color: #374151;">${details}</td>
-        <td style="text-align: center; width: 110px; padding: 10px 8px; border-bottom: 1px solid #E5E7EB; font-size: 12px; color: #4B5563;">${it.billNumber || '-'}</td>
-        <td style="text-align: center; width: 85px; padding: 10px 8px; border-bottom: 1px solid #E5E7EB;">${renderAttachmentBadgeHtml(Boolean(claimAttachmentStats.itemFlags[idx]))}</td>
-        <td style="text-align: right; width: 110px; padding: 10px 12px; border-bottom: 1px solid #E5E7EB; font-size: 13px; font-weight: 700; color: #111827;">₹${formatCurrency(it.amount)}</td>
+        <td style="text-align: center; width: 40px; padding: 10px 8px; border-bottom: 1px solid #E5E7EB; font-size: 12px; color: #4B5563; vertical-align: top;">${idx + 1}</td>
+        <td style="padding: 10px 12px; border-bottom: 1px solid #E5E7EB; font-size: 12px; font-weight: 600; color: #111827; vertical-align: top;">${it.expenseType || claim.expenseType || 'General'}</td>
+        <td style="padding: 10px 12px; border-bottom: 1px solid #E5E7EB; font-size: 12px; color: #374151; vertical-align: top;">${details}</td>
+        <td style="text-align: center; width: 110px; padding: 10px 8px; border-bottom: 1px solid #E5E7EB; font-size: 12px; color: #4B5563; vertical-align: top;">${it.billNumber || '-'}</td>
+        <td style="text-align: center; width: 85px; padding: 10px 8px; border-bottom: 1px solid #E5E7EB; vertical-align: top;">${renderAttachmentBadgeHtml(Boolean(claimAttachmentStats.itemFlags[idx]))}</td>
+        <td style="text-align: right; width: 110px; padding: 10px 12px; border-bottom: 1px solid #E5E7EB; font-size: 13px; font-weight: 700; color: #111827; vertical-align: top;">₹${formatCurrency(it.amount)}</td>
       </tr>
     `;
   }).join('');
@@ -916,78 +916,28 @@ async function generateExpenseReportPDF({ userId, orgAccountId = null, startDate
   }
 
       const rowsHtml = claims.length === 0
-      ? `<tr><td colspan="9" style="text-align: center; padding: 24px; color: #6B7280; font-size: 13px;">No expense claims found matching the criteria.</td></tr>`
+      ? `<tbody><tr><td colspan="9" style="text-align: center; padding: 24px; color: #6B7280; font-size: 13px;">No expense claims found matching the criteria.</td></tr></tbody>`
       : claims.map((c, idx) => {
           const its = parseClaimItems(c);
           const hasItemBreakdown = its.length > 0;
           const attachmentStats = getClaimAttachmentStats(c, its);
 
-          let itemBills = [];
-          if (hasItemBreakdown) {
-            itemBills = its.map(it => it.billNumber).filter(Boolean);
-          }
-          const billDisplay = c.billNumber || (itemBills.length > 0 ? itemBills.join(', ') : '-');
+          const displayItems = hasItemBreakdown
+            ? its
+            : [{
+                expenseType: c.expenseType,
+                description: c.description,
+                travelFrom: c.travelFrom,
+                travelTo: c.travelTo,
+                mode: c.mode,
+                billNumber: c.billNumber,
+                amount: c.amount
+              }];
 
-          const attachmentCellHtml = hasItemBreakdown
-            ? `
-              <table style="width: 100%; border-collapse: collapse; font-size: 9.5px;">
-                <tbody>
-                  ${its.map((_, i) => {
-                    const isLast = i === its.length - 1;
-                    const attached = Boolean(attachmentStats.itemFlags[i]);
-                    return `
-                      <tr style="border-bottom: ${isLast ? 'none' : '1px dashed #E2E8F0'};">
-                        <td style="padding: 3px 0; text-align: center; vertical-align: middle;">
-                          ${renderAttachmentBadgeHtml(attached, its.length > 1 ? `#${i + 1}` : '')}
-                        </td>
-                      </tr>
-                    `;
-                  }).join('')}
-                </tbody>
-              </table>
-            `
-            : `<div style="text-align: center;">${renderAttachmentBadgeHtml(Boolean(attachmentStats.itemFlags[0]))}</div>`;
-
-          let detailsHtml = '';
-          if (hasItemBreakdown) {
-            detailsHtml = `
-              <table style="width: 100%; border-collapse: collapse; font-size: 9.5px;">
-                <tbody>
-                  ${its.map((it, i) => {
-                    let route = '';
-                    if (it.travelFrom || it.travelTo) {
-                      route = `${[it.travelFrom, it.travelTo].filter(Boolean).join(' → ')}`;
-                    }
-                    const label = route || it.description || it.expenseType || `Item #${i + 1}`;
-                    const isLast = i === its.length - 1;
-                    return `
-                      <tr style="border-bottom: ${isLast ? 'none' : '1px dashed #E2E8F0'};">
-                        <td style="padding: 3px 0; color: #1E293B; vertical-align: top;">
-                          <span style="font-weight: 700; color: #0F3B8C; margin-right: 4px;">#${i + 1}</span>
-                          ${it.expenseType && it.expenseType !== c.expenseType ? `<span style="background: #F1F5F9; color: #475569; padding: 1px 4px; border-radius: 3px; font-size: 8.5px; margin-right: 3px;">${it.expenseType}</span>` : ''}
-                          <span style="font-weight: 600;">${label}</span>
-                          ${it.mode ? `<span style="color: #0284C7; font-size: 8.5px; margin-left: 4px; background: #EFF6FF; padding: 1px 5px; border-radius: 3px; border: 0.5px solid #BFDBFE; font-weight: 600;">${it.mode}</span>` : ''}
-                          ${it.billNumber ? `<span style="color: #64748B; font-size: 8px; margin-left: 4px;">[Bill: ${it.billNumber}]</span>` : ''}
-                          ${it.description && route ? `<div style="font-size: 8.5px; color: #64748B; margin-left: 18px;">${it.description}</div>` : ''}
-                        </td>
-                        <td style="padding: 3px 0 3px 8px; text-align: right; font-weight: 700; font-size: 10.5px; color: #0F172A; white-space: nowrap; vertical-align: top;">
-                          ₹${formatCurrency(it.amount)}
-                        </td>
-                      </tr>
-                    `;
-                  }).join('')}
-                </tbody>
-              </table>
-              ${c.description ? `<div style="font-size: 8.5px; color: #64748B; margin-top: 3px; font-style: italic; border-top: 1px solid #F1F5F9; padding-top: 2px;">Note: ${c.description}</div>` : ''}
-            `;
-          } else {
-            let details = c.description || '-';
-            if (c.travelFrom || c.travelTo) {
-              details = `${[c.travelFrom, c.travelTo].filter(Boolean).join(' → ')}${c.mode ? ` (${c.mode})` : ''}`;
-              if (c.description) details += `<br/><span style="font-size: 8.5px; color: #64748B;">${c.description}</span>`;
-            }
-            detailsHtml = `<div style="font-size: 10.5px; color: #374151;">${details}</div>`;
-          }
+          const hasNoteRow = hasItemBreakdown && Boolean(c.description);
+          const totalRowsForClaim = displayItems.length + (hasNoteRow ? 1 : 0);
+          const claimBorder = '1.5px solid #CBD5E1';
+          const itemBorder = '1px dashed #E2E8F0';
 
           const s = String(c.status || 'pending').toLowerCase();
           let sColor = '#F59E0B', sBg = '#FEF3C7';
@@ -999,41 +949,95 @@ async function generateExpenseReportPDF({ userId, orgAccountId = null, startDate
             ? (c.approvedAmount !== null && c.approvedAmount !== undefined ? c.approvedAmount : c.amount)
             : null;
 
-          return `
-            <tr>
-              <td style="text-align: center; padding: 8px 6px; border-bottom: 1px solid #E5E7EB; font-size: 11px; color: #4B5563; vertical-align: top;">${idx + 1}</td>
-              <td style="padding: 8px 10px; border-bottom: 1px solid #E5E7EB; font-size: 11px; color: #111827; vertical-align: top;">
-                <div style="display: flex; align-items: center; gap: 5px; flex-wrap: nowrap;">
-                  <strong style="white-space: nowrap;">${c.claimId || `EC-${c.id}`}</strong>
-                  ${renderAttachmentPercentPillHtml(attachmentStats)}
+          const itemRowsHtml = displayItems.map((it, i) => {
+            const isLastClaimRow = !hasNoteRow && i === displayItems.length - 1;
+            const rowBorder = isLastClaimRow ? claimBorder : itemBorder;
+
+            let particularsCellHtml = '';
+            if (hasItemBreakdown) {
+              let route = '';
+              if (it.travelFrom || it.travelTo) {
+                route = `${[it.travelFrom, it.travelTo].filter(Boolean).join(' → ')}`;
+              }
+              const label = route || it.description || it.expenseType || `Item #${i + 1}`;
+              particularsCellHtml = `
+                <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; font-size: 9.5px; line-height: 1.35;">
+                  <div style="color: #1E293B; flex: 1; min-width: 0;">
+                    <span style="font-weight: 700; color: #0F3B8C; margin-right: 4px;">#${i + 1}</span>
+                    ${it.expenseType && it.expenseType !== c.expenseType ? `<span style="background: #F1F5F9; color: #475569; padding: 1px 4px; border-radius: 3px; font-size: 8.5px; margin-right: 3px;">${it.expenseType}</span>` : ''}
+                    <span style="font-weight: 600;">${label}</span>
+                    ${it.mode ? `<span style="color: #0284C7; font-size: 8.5px; margin-left: 4px; background: #EFF6FF; padding: 1px 5px; border-radius: 3px; border: 0.5px solid #BFDBFE; font-weight: 600;">${it.mode}</span>` : ''}
+                    ${it.billNumber ? `<span style="color: #64748B; font-size: 8px; margin-left: 4px;">[Bill: ${it.billNumber}]</span>` : ''}
+                    ${it.description && route ? `<div style="font-size: 8.5px; color: #64748B; margin-left: 18px; margin-top: 1px;">${it.description}</div>` : ''}
+                  </div>
+                  <div style="font-weight: 700; font-size: 10.5px; color: #0F172A; white-space: nowrap; flex-shrink: 0; line-height: 1.35;">
+                    ₹${formatCurrency(it.amount)}
+                  </div>
                 </div>
-                ${!userId && userMap[c.userId] ? `<span style="color: #0F3B8C; font-weight: 700; font-size: 10px; display: block; margin-top: 2px;">${userMap[c.userId]}</span>` : ''}
-                <span style="color: #6B7280; font-size: 10px; display: block; margin-top: 2px;">${formatDate(c.expenseDate)}</span>
+              `;
+            } else {
+              let details = c.description || '-';
+              if (c.travelFrom || c.travelTo) {
+                details = `${[c.travelFrom, c.travelTo].filter(Boolean).join(' → ')}${c.mode ? ` (${c.mode})` : ''}`;
+                if (c.description) details += `<br/><span style="font-size: 8.5px; color: #64748B;">${c.description}</span>`;
+              }
+              particularsCellHtml = `<div style="font-size: 10.5px; color: #374151; line-height: 1.35;">${details}</div>`;
+            }
+
+            const billDisplay = it.billNumber || (i === 0 && c.billNumber ? c.billNumber : '-');
+            const attached = Boolean(attachmentStats.itemFlags[i]);
+            const attachmentBadge = renderAttachmentBadgeHtml(attached, displayItems.length > 1 ? `#${i + 1}` : '');
+
+            const itemCells = `
+              <td style="padding: 6px 10px; border-bottom: ${rowBorder}; vertical-align: top;">
+                ${particularsCellHtml}
               </td>
-              <td style="padding: 8px 10px; border-bottom: 1px solid #E5E7EB; font-size: 11px; color: #111827; font-weight: 600; vertical-align: top;">
-                ${c.expenseType || 'General'}
-              </td>
-              <td style="padding: 6px 10px; border-bottom: 1px solid #E5E7EB; vertical-align: top;">
-                ${detailsHtml}
-              </td>
-              <td style="text-align: center; padding: 8px 6px; border-bottom: 1px solid #E5E7EB; font-size: 11px; color: #4B5563; vertical-align: top;">
+              <td style="text-align: center; padding: 6px 6px; border-bottom: ${rowBorder}; font-size: 10.5px; color: #4B5563; vertical-align: top;">
                 ${billDisplay}
               </td>
-              <td style="text-align: center; padding: 6px 6px; border-bottom: 1px solid #E5E7EB; vertical-align: top;">
-                ${attachmentCellHtml}
+              <td style="text-align: center; padding: 6px 6px; border-bottom: ${rowBorder}; vertical-align: top;">
+                ${attachmentBadge}
               </td>
-              <td style="text-align: center; padding: 8px 6px; border-bottom: 1px solid #E5E7EB; vertical-align: top;">
-                <span style="display: inline-block; padding: 2px 8px; border-radius: 9999px; font-size: 9px; font-weight: 700; text-transform: uppercase; background: ${sBg}; color: ${sColor}; border: 0.5px solid ${sColor};">${s}</span>
-              </td>
-              <td style="text-align: right; padding: 8px 10px; border-bottom: 1px solid #E5E7EB; font-size: 12px; font-weight: 800; color: #111827; white-space: nowrap; vertical-align: top;">
-                ₹${formatCurrency(c.amount)}
-                ${hasItemBreakdown && its.length > 1 ? `<div style="font-size: 8.5px; color: #6B7280; font-weight: 600; margin-top: 3px;">Total (${its.length} items)</div>` : ''}
-              </td>
-              <td style="text-align: right; padding: 8px 10px; border-bottom: 1px solid #E5E7EB; font-size: 12px; font-weight: 700; color: ${approvedAmt !== null ? '#059669' : '#9CA3AF'}; white-space: nowrap; vertical-align: top;">
-                ${approvedAmt !== null ? `₹${formatCurrency(approvedAmt)}` : '-'}
-              </td>
-            </tr>
-          `;
+            `;
+
+            if (i === 0) {
+              return `
+                <tr>
+                  <td rowspan="${totalRowsForClaim}" style="text-align: center; padding: 8px 6px; border-bottom: ${claimBorder}; font-size: 11px; color: #4B5563; vertical-align: top;">${idx + 1}</td>
+                  <td rowspan="${totalRowsForClaim}" style="padding: 8px 10px; border-bottom: ${claimBorder}; font-size: 11px; color: #111827; vertical-align: top;">
+                    <div style="display: flex; align-items: center; gap: 5px; flex-wrap: nowrap;">
+                      <strong style="white-space: nowrap;">${c.claimId || `EC-${c.id}`}</strong>
+                      ${renderAttachmentPercentPillHtml(attachmentStats)}
+                    </div>
+                    ${!userId && userMap[c.userId] ? `<span style="color: #0F3B8C; font-weight: 700; font-size: 10px; display: block; margin-top: 2px;">${userMap[c.userId]}</span>` : ''}
+                    <span style="color: #6B7280; font-size: 10px; display: block; margin-top: 2px;">${formatDate(c.expenseDate)}</span>
+                  </td>
+                  <td rowspan="${totalRowsForClaim}" style="padding: 8px 10px; border-bottom: ${claimBorder}; font-size: 11px; color: #111827; font-weight: 600; vertical-align: top;">
+                    ${c.expenseType || 'General'}
+                  </td>
+                  ${itemCells}
+                  <td rowspan="${totalRowsForClaim}" style="text-align: center; padding: 8px 6px; border-bottom: ${claimBorder}; vertical-align: top;">
+                    <span style="display: inline-block; padding: 2px 8px; border-radius: 9999px; font-size: 9px; font-weight: 700; text-transform: uppercase; background: ${sBg}; color: ${sColor}; border: 0.5px solid ${sColor};">${s}</span>
+                  </td>
+                  <td rowspan="${totalRowsForClaim}" style="text-align: right; padding: 8px 10px; border-bottom: ${claimBorder}; font-size: 12px; font-weight: 800; color: #111827; white-space: nowrap; vertical-align: top;">
+                    ₹${formatCurrency(c.amount)}
+                    ${hasItemBreakdown && its.length > 1 ? `<div style="font-size: 8.5px; color: #6B7280; font-weight: 600; margin-top: 3px;">Total (${its.length} items)</div>` : ''}
+                  </td>
+                  <td rowspan="${totalRowsForClaim}" style="text-align: right; padding: 8px 10px; border-bottom: ${claimBorder}; font-size: 12px; font-weight: 700; color: ${approvedAmt !== null ? '#059669' : '#9CA3AF'}; white-space: nowrap; vertical-align: top;">
+                    ${approvedAmt !== null ? `₹${formatCurrency(approvedAmt)}` : '-'}
+                  </td>
+                </tr>
+              `;
+            }
+
+            return `<tr>${itemCells}</tr>`;
+          }).join('');
+
+          const noteRowHtml = hasNoteRow
+            ? `<tr><td colspan="3" style="padding: 4px 10px 6px 10px; border-bottom: ${claimBorder}; font-size: 8.5px; color: #64748B; font-style: italic;">Note: ${c.description}</td></tr>`
+            : '';
+
+          return `<tbody class="claim-group">${itemRowsHtml}${noteRowHtml}</tbody>`;
         }).join('');
 
   const html = `
@@ -1145,8 +1149,17 @@ async function generateExpenseReportPDF({ userId, orgAccountId = null, startDate
       border-collapse: collapse;
       margin-bottom: 16px;
       border: 1px solid #E5E7EB;
-      border-radius: 6px;
-      overflow: hidden;
+    }
+    .table-container thead {
+      display: table-header-group;
+    }
+    .table-container tbody.claim-group {
+      break-inside: avoid;
+      page-break-inside: avoid;
+    }
+    .table-container tr {
+      break-inside: avoid;
+      page-break-inside: avoid;
     }
     .table-container th {
       background: #0F3B8C;
@@ -1273,16 +1286,16 @@ async function generateExpenseReportPDF({ userId, orgAccountId = null, startDate
         <th style="text-align: right; width: 82px;">Approved (₹)</th>
       </tr>
     </thead>
+    ${rowsHtml}
+    ${claims.length > 0 ? `
     <tbody>
-      ${rowsHtml}
-      ${claims.length > 0 ? `
       <tr class="grand-total-row">
         <td colspan="7" style="text-align: right;">Total Summary:</td>
         <td style="text-align: right;">₹${formatCurrency(totalClaimed)}</td>
         <td style="text-align: right; color: #059669;">₹${formatCurrency(totalApproved)}</td>
       </tr>
-      ` : ''}
     </tbody>
+    ` : ''}
   </table>
 
   ${totalExpenseAdvance > 0 ? `
