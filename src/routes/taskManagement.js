@@ -1,5 +1,5 @@
 const express = require('express');
-const { Activity, Meeting, MeetingAttendee, Ticket, TicketHistory, ActivityHistory, MeetingHistory, User, StaffProfile, sequelize, TaskObserverMapping, ActivityTitle } = require('../models');
+const { Activity, Meeting, MeetingAttendee, Ticket, TicketAssignee, TicketHistory, ActivityHistory, MeetingHistory, User, StaffProfile, sequelize, TaskObserverMapping, ActivityTitle } = require('../models');
 const { authRequired } = require('../middleware/auth');
 const { tenantEnforce } = require('../middleware/tenant');
 const { upload } = require('../upload');
@@ -10,6 +10,30 @@ const router = express.Router();
 // Allow admin or staff with task_management_tab permission (implicitly handled via route mounting, but we enforce org/auth here)
 router.use(authRequired);
 router.use(tenantEnforce);
+
+function getAllocatedUserIds(body = {}) {
+    let rawIds = body.allocatedToIds;
+    if (typeof rawIds === 'string') {
+        try {
+            rawIds = JSON.parse(rawIds);
+        } catch (_) {
+            rawIds = [rawIds];
+        }
+    }
+    if (!Array.isArray(rawIds)) rawIds = rawIds !== undefined ? [rawIds] : [body.allocatedTo];
+    return [...new Set(rawIds.map(Number).filter(id => Number.isInteger(id) && id > 0))];
+}
+
+async function validateAllocatedUsers(userIds, orgAccountId) {
+    if (!userIds.length) return false;
+    const count = await User.count({
+        where: {
+            id: { [Op.in]: userIds },
+            orgAccountId
+        }
+    });
+    return count === userIds.length;
+}
 
 // Helper to get allowed staff IDs for a user
 async function getAllowedStaffIds(req) {
@@ -686,9 +710,14 @@ router.get('/tickets', async (req, res) => {
         const where = { orgAccountId: req.tenantOrgAccountId };
         // Tickets can be raised BY or TO the staff. Observers usually manage assigned staff's work.
         if (allowedIds) {
+            const assignedRows = await TicketAssignee.findAll({
+                where: { userId: { [Op.in]: allowedIds } },
+                attributes: ['ticketId']
+            });
             where[Op.or] = [
                 { allocatedTo: allowedIds },
-                { allocatedBy: allowedIds }
+                { allocatedBy: allowedIds },
+                { id: { [Op.in]: assignedRows.map(row => row.ticketId) } }
             ];
         } else if (Array.isArray(allowedIds)) return res.json({ success: true, tickets: [] });
 
@@ -705,6 +734,13 @@ router.get('/tickets', async (req, res) => {
                     model: User,
                     as: 'assignee',
                     attributes: ['id'],
+                    include: [{ model: StaffProfile, as: 'profile', attributes: ['name'] }]
+                },
+                {
+                    model: User,
+                    as: 'assignedStaff',
+                    attributes: ['id'],
+                    through: { attributes: [] },
                     include: [{ model: StaffProfile, as: 'profile', attributes: ['name'] }]
                 },
                 {
@@ -742,10 +778,14 @@ router.get('/tickets', async (req, res) => {
 // Admin: Create Ticket
 router.post('/tickets', upload.single('attachment'), async (req, res) => {
     try {
-        const { allocatedTo, title, description, priority, dueDate, ticketId } = req.body;
+        const { title, description, priority, dueDate, ticketId } = req.body;
+        const allocatedToIds = getAllocatedUserIds(req.body);
         
-        if (!allocatedTo || !title || !ticketId) {
-            return res.status(400).json({ success: false, message: 'Assignee, Title and Ticket ID are required' });
+        if (!allocatedToIds.length || !title || !ticketId) {
+            return res.status(400).json({ success: false, message: 'At least one assignee, Title and Ticket ID are required' });
+        }
+        if (!(await validateAllocatedUsers(allocatedToIds, req.tenantOrgAccountId))) {
+            return res.status(400).json({ success: false, message: 'One or more selected staff members are invalid' });
         }
 
         const existing = await Ticket.findOne({ where: { ticketId, orgAccountId: req.tenantOrgAccountId } });
@@ -756,7 +796,7 @@ router.post('/tickets', upload.single('attachment'), async (req, res) => {
         const ticketData = {
             orgAccountId: req.tenantOrgAccountId,
             allocatedBy: req.user.id,
-            allocatedTo,
+            allocatedTo: allocatedToIds[0],
             title,
             ticketId,
             description,
@@ -770,14 +810,17 @@ router.post('/tickets', upload.single('attachment'), async (req, res) => {
             ticketData.attachment = `/uploads/${req.file.filename}`;
         }
 
-        const ticket = await Ticket.create(ticketData);
-
-        await TicketHistory.create({
-            ticketId: ticket.id,
-            updatedById: req.user.id,
-            oldStatus: 'NONE',
-            newStatus: 'SCHEDULE',
-            remarks: 'Ticket created by admin/observer'
+        const ticket = await sequelize.transaction(async transaction => {
+            const createdTicket = await Ticket.create(ticketData, { transaction });
+            await createdTicket.setAssignedStaff(allocatedToIds, { transaction });
+            await TicketHistory.create({
+                ticketId: createdTicket.id,
+                updatedById: req.user.id,
+                oldStatus: 'NONE',
+                newStatus: 'SCHEDULE',
+                remarks: 'Ticket created by admin/observer'
+            }, { transaction });
+            return createdTicket;
         });
 
         res.status(201).json({ success: true, ticket });
@@ -805,9 +848,20 @@ router.get('/tickets/search/:ticketId', async (req, res) => {
 // Admin: Update Ticket
 router.patch('/tickets/:id', upload.single('attachment'), async (req, res) => {
     try {
-        const { allocatedTo, title, description, priority, dueDate, ticketId } = req.body;
+        const { title, description, priority, dueDate, ticketId } = req.body;
         const ticket = await Ticket.findOne({ where: { id: req.params.id, orgAccountId: req.tenantOrgAccountId } });
         if (!ticket) return res.status(404).json({ success: false, message: 'Ticket not found' });
+
+        const assignmentProvided = req.body?.allocatedToIds !== undefined || req.body?.allocatedTo !== undefined;
+        const allocatedToIds = assignmentProvided
+            ? getAllocatedUserIds(req.body)
+            : [Number(ticket.allocatedTo)];
+        if (!allocatedToIds.length) {
+            return res.status(400).json({ success: false, message: 'Please select at least one staff member' });
+        }
+        if (!(await validateAllocatedUsers(allocatedToIds, req.tenantOrgAccountId))) {
+            return res.status(400).json({ success: false, message: 'One or more selected staff members are invalid' });
+        }
 
         if (ticketId && ticketId !== ticket.ticketId) {
             const existing = await Ticket.findOne({ where: { ticketId, orgAccountId: req.tenantOrgAccountId } });
@@ -816,20 +870,30 @@ router.patch('/tickets/:id', upload.single('attachment'), async (req, res) => {
             }
         }
 
-        const updateData = { allocatedTo, title, description, priority, dueDate, ticketId, updatedBy: req.user.id };
+        const updateData = {
+            allocatedTo: allocatedToIds[0],
+            title,
+            description,
+            priority,
+            dueDate,
+            ticketId,
+            updatedBy: req.user.id
+        };
         if (req.file) {
             updateData.attachment = `/uploads/${req.file.filename}`;
         }
 
         const oldStatus = ticket.status;
-        await ticket.update(updateData);
-
-        await TicketHistory.create({
-            ticketId: ticket.id,
-            updatedById: req.user.id,
-            oldStatus,
-            newStatus: oldStatus,
-            remarks: 'Ticket details updated by admin/observer'
+        await sequelize.transaction(async transaction => {
+            await ticket.update(updateData, { transaction });
+            if (assignmentProvided) await ticket.setAssignedStaff(allocatedToIds, { transaction });
+            await TicketHistory.create({
+                ticketId: ticket.id,
+                updatedById: req.user.id,
+                oldStatus,
+                newStatus: oldStatus,
+                remarks: 'Ticket details updated by admin/observer'
+            }, { transaction });
         });
 
         res.json({ success: true, ticket });

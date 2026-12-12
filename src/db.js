@@ -1,6 +1,6 @@
 const bcrypt = require('bcryptjs');
 
-const { sequelize, User, StaffProfile, OrgAccount, MailCampaign, MailQueue, JobPosting, Candidate, Interview, RefreshToken } = require('./models');
+const { sequelize, User, StaffProfile, OrgAccount, MailCampaign, MailQueue, JobPosting, Candidate, Interview, RefreshToken, TicketAssignee } = require('./models');
 
 async function initDb() {
   const maxAttempts = 3;
@@ -43,6 +43,14 @@ async function initDb() {
     console.log('⏰ RefreshToken table synced.');
   } catch (err) {
     console.log('⚠️ Error syncing RefreshToken table:', err.message);
+  }
+
+  try {
+    await TicketAssignee.sync();
+    console.log('⏰ Ticket assignees table synced.');
+  } catch (err) {
+    console.error('⚠️ Error syncing ticket assignees table:', err.message);
+    throw err;
   }
 
   // Ensure notifications table exists

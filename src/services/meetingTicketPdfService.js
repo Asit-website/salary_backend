@@ -4,6 +4,7 @@ const {
   Meeting,
   MeetingAttendee,
   Ticket,
+  TicketAssignee,
   User,
   StaffProfile,
   OrgBusinessInfo,
@@ -474,9 +475,27 @@ async function generateTicketsReportPDF({
   });
 
   // Filter by userId if staff-scoped (allocated to or allocated by)
+  let ticketAssigneeRows = [];
+  if (tickets.length) {
+    ticketAssigneeRows = await TicketAssignee.findAll({
+      where: { ticketId: { [Op.in]: tickets.map(ticket => ticket.id) } },
+      attributes: ['ticketId', 'userId']
+    });
+  }
   if (userId) {
     const uid = Number(userId);
-    tickets = tickets.filter(t => t.allocatedTo === uid || t.allocatedBy === uid);
+    const assignedTicketIds = new Set(
+      ticketAssigneeRows
+        .filter(row => Number(row.userId) === uid)
+        .map(row => String(row.ticketId))
+    );
+    tickets = tickets.filter(t =>
+      Number(t.allocatedTo) === uid ||
+      Number(t.allocatedBy) === uid ||
+      assignedTicketIds.has(String(t.id))
+    );
+    const ticketIds = new Set(tickets.map(ticket => String(ticket.id)));
+    ticketAssigneeRows = ticketAssigneeRows.filter(row => ticketIds.has(String(row.ticketId)));
   }
 
   if (search && String(search).trim()) {
@@ -496,6 +515,15 @@ async function generateTicketsReportPDF({
     if (t.allocatedTo) allUserIds.add(t.allocatedTo);
     if (t.allocatedBy) allUserIds.add(t.allocatedBy);
     if (t.updatedBy) allUserIds.add(t.updatedBy);
+  });
+  ticketAssigneeRows.forEach(row => allUserIds.add(row.userId));
+
+  const assigneeIdsByTicket = new Map();
+  ticketAssigneeRows.forEach(row => {
+    const key = String(row.ticketId);
+    const ids = assigneeIdsByTicket.get(key) || [];
+    ids.push(row.userId);
+    assigneeIdsByTicket.set(key, ids);
   });
 
   const staffMap = {};
@@ -556,7 +584,10 @@ async function generateTicketsReportPDF({
   });
 
   const rowsHtml = tickets.map((t, idx) => {
-    const assigneeName = staffMap[t.allocatedTo] || `User #${t.allocatedTo}`;
+    const assigneeIds = assigneeIdsByTicket.get(String(t.id)) || [t.allocatedTo];
+    const assigneeName = [...new Set(assigneeIds)]
+      .map(id => staffMap[id] || `User #${id}`)
+      .join(', ');
     const creatorName = staffMap[t.allocatedBy] || `User #${t.allocatedBy}`;
     const updaterName = t.updatedBy ? (staffMap[t.updatedBy] || `User #${t.updatedBy}`) : null;
 

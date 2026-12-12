@@ -16958,6 +16958,174 @@ router.post("/expenses/:claimId/pay", async (req, res) => {
   }
 });
 
+router.post("/expenses/bulk-action", async (req, res) => {
+  try {
+    const orgId = requireOrg(req, res);
+    if (!orgId) return;
+
+    const { claimIds: requestedIds, action, payments: requestedPayments } = req.body || {};
+    const allowedActions = ["approve", "settle_with_payroll", "pay_without_payroll"];
+    if (!Array.isArray(requestedIds) || requestedIds.length === 0 || requestedIds.length > 100) {
+      return res.status(400).json({ success: false, message: "Select between 1 and 100 expense claims" });
+    }
+    if (!allowedActions.includes(action)) {
+      return res.status(400).json({ success: false, message: "Invalid bulk expense action" });
+    }
+
+    const claimIds = [...new Set(requestedIds.map(Number))];
+    if (claimIds.some(id => !Number.isSafeInteger(id) || id <= 0)) {
+      return res.status(400).json({ success: false, message: "Invalid expense claim IDs" });
+    }
+
+    const paymentAmounts = new Map();
+    if (action === "pay_without_payroll") {
+      if (!Array.isArray(requestedPayments) || requestedPayments.length !== claimIds.length) {
+        return res.status(400).json({ success: false, message: "Enter a payment amount for every selected claim" });
+      }
+      for (const payment of requestedPayments) {
+        const claimId = Number(payment?.claimId);
+        const amount = Number(payment?.amount);
+        if (
+          !Number.isSafeInteger(claimId)
+          || !claimIds.includes(claimId)
+          || paymentAmounts.has(claimId)
+          || !Number.isFinite(amount)
+          || amount <= 0
+        ) {
+          return res.status(400).json({ success: false, message: "Invalid bulk payment details" });
+        }
+        paymentAmounts.set(claimId, amount);
+      }
+    }
+
+    const orgStaffIds = (
+      await User.findAll({
+        where: { orgAccountId: orgId, role: "staff" },
+        attributes: ["id"],
+      })
+    ).map(user => user.id);
+    if (orgStaffIds.length === 0) {
+      return res.status(404).json({ success: false, message: "No expense claims found" });
+    }
+
+    const result = await sequelize.transaction(async transaction => {
+      const claims = await ExpenseClaim.findAll({
+        where: { id: claimIds, userId: orgStaffIds },
+        transaction,
+      });
+      if (claims.length !== claimIds.length) {
+        const error = new Error("One or more selected claims were not found");
+        error.statusCode = 404;
+        throw error;
+      }
+
+      const expectedStatus = action === "approve" ? "pending" : "approved";
+      const eligibleClaims = claims.filter(claim => claim.status === expectedStatus);
+      if (eligibleClaims.length === 0) {
+        const error = new Error(
+          action === "approve"
+            ? "There are no pending claims to approve"
+            : "There are no approved claims to settle",
+        );
+        error.statusCode = 400;
+        throw error;
+      }
+
+      const updatedClaims = [];
+      let totalAmount = 0;
+      const now = new Date();
+
+      for (const claim of eligibleClaims) {
+        if (action === "approve") {
+          await claim.update({
+            status: "approved",
+            approvedAmount: Number(claim.amount || 0),
+            approvedAt: now,
+            approvedBy: req.user?.name || req.user?.phone || "Admin",
+          }, { transaction });
+          totalAmount += Number(claim.amount || 0);
+        } else if (action === "settle_with_payroll") {
+          await claim.update({ status: "settled", settledAt: now }, { transaction });
+          const totalAllowed = Number(
+            claim.approvedAmount !== null && claim.approvedAmount !== undefined
+              ? claim.approvedAmount
+              : claim.amount || 0,
+          );
+          totalAmount += Math.max(0, totalAllowed - Number(claim.paidAmount || 0));
+        } else {
+          const totalAllowed = Number(
+            claim.approvedAmount !== null && claim.approvedAmount !== undefined
+              ? claim.approvedAmount
+              : claim.amount || 0,
+          );
+          const currentPaid = Number(claim.paidAmount || 0);
+          const remaining = Math.max(0, Math.round((totalAllowed - currentPaid) * 100) / 100);
+          if (!Number.isFinite(remaining) || remaining <= 0) continue;
+
+          const paymentAmount = paymentAmounts.get(Number(claim.id));
+          if (!Number.isFinite(paymentAmount) || paymentAmount <= 0 || paymentAmount > remaining) {
+            const error = new Error(`Payment amount for claim ${claim.claimId || claim.id} must be greater than zero and no more than ₹${remaining}`);
+            error.statusCode = 400;
+            throw error;
+          }
+
+          let payments = [];
+          if (Array.isArray(claim.payments)) {
+            payments = claim.payments;
+          } else if (typeof claim.payments === "string") {
+            try {
+              const parsed = JSON.parse(claim.payments);
+              if (Array.isArray(parsed)) payments = parsed;
+            } catch (_) {
+              payments = [];
+            }
+          }
+          const paidAmount = Math.round((currentPaid + paymentAmount) * 100) / 100;
+          payments.push({ amount: paymentAmount, date: now });
+          const patch = {
+            paidAmount,
+            paidAt: now,
+            payments,
+          };
+          if (paidAmount >= totalAllowed) {
+            patch.status = "settled";
+            patch.settledAt = now;
+          }
+          await claim.update(patch, { transaction });
+          totalAmount += paymentAmount;
+        }
+        updatedClaims.push(claim);
+      }
+
+      if (updatedClaims.length === 0) {
+        const error = new Error("There are no approved claims with an unpaid balance to pay");
+        error.statusCode = 400;
+        throw error;
+      }
+
+      return {
+        claims: updatedClaims,
+        totalAmount: Math.round(totalAmount * 100) / 100,
+        skippedCount: claims.length - updatedClaims.length,
+      };
+    });
+
+    return res.json({
+      success: true,
+      updatedCount: result.claims.length,
+      skippedCount: result.skippedCount,
+      totalAmount: result.totalAmount,
+      claims: result.claims,
+    });
+  } catch (error) {
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({ success: false, message: error.message });
+    }
+    console.error("Bulk expense action error:", error);
+    return res.status(500).json({ success: false, message: "Failed to process selected expense claims" });
+  }
+});
+
 // Delete expense claim (org-scoped)
 router.delete("/expenses/:claimId", async (req, res) => {
   try {
@@ -30795,6 +30963,8 @@ router.get("/sales/clients", async (req, res) => {
       order: [["createdAt", "DESC"]],
     });
 
+    const { extractDealersFromClient } = require("../utils/salesClientHelper");
+
     const data = rows.map((r) => {
       return {
         id: r.id,
@@ -30803,6 +30973,7 @@ router.get("/sales/clients", async (req, res) => {
         clientType: r.clientType || null,
         location: r.location || null,
         extra: r.extra || null,
+        dealers: extractDealersFromClient(r),
         active: r.active !== false,
         createdAt: r.createdAt,
         staffIds: (r.assignedStaff || []).map((s) => s.id),
@@ -30826,17 +30997,20 @@ router.post("/sales/clients", async (req, res) => {
   try {
     const orgId = requireOrg(req, res);
     if (!orgId) return;
-    const { name, phone, clientType, location, extra, staffIds } =
+    const { name, phone, clientType, location, extra, staffIds, dealers } =
       req.body || {};
     if (!name)
       return res.status(400).json({ success: false, message: "name required" });
+
+    const { mergeDealersIntoExtra, extractDealersFromClient } = require("../utils/salesClientHelper");
+    const mergedExtra = dealers !== undefined ? mergeDealersIntoExtra(extra, dealers) : (extra || null);
 
     const client = await Client.create({
       name: String(name),
       phone: phone ? String(phone) : null,
       clientType: clientType ? String(clientType) : null,
       location: location ? String(location) : null,
-      extra: extra || null,
+      extra: mergedExtra,
       orgAccountId: orgId,
       createdBy: req.user?.id || null,
     });
@@ -30851,7 +31025,10 @@ router.post("/sales/clients", async (req, res) => {
       await ClientAssignment.bulkCreate(assignments);
     }
 
-    return res.json({ success: true, client });
+    return res.json({
+      success: true,
+      client: { ...client.toJSON(), dealers: extractDealersFromClient(client) },
+    });
   } catch (e) {
     console.error("Create sales client error:", e);
     return res
@@ -30869,15 +31046,20 @@ router.put("/sales/clients/:id", async (req, res) => {
     if (!client)
       return res.status(404).json({ success: false, message: "Not found" });
 
-    const { name, phone, clientType, location, extra, active, staffIds } =
+    const { name, phone, clientType, location, extra, active, staffIds, dealers } =
       req.body || {};
+
+    const { mergeDealersIntoExtra, extractDealersFromClient } = require("../utils/salesClientHelper");
+    const nextExtra = dealers !== undefined
+      ? mergeDealersIntoExtra(extra !== undefined ? extra : client.extra, dealers)
+      : (extra ?? client.extra);
 
     await client.update({
       name: name ?? client.name,
       phone: phone ?? client.phone,
       clientType: clientType ?? client.clientType,
       location: location ?? client.location,
-      extra: extra ?? client.extra,
+      extra: nextExtra,
       active: active !== undefined ? !!active : client.active,
     });
 
@@ -30896,7 +31078,10 @@ router.put("/sales/clients/:id", async (req, res) => {
       }
     }
 
-    return res.json({ success: true, client });
+    return res.json({
+      success: true,
+      client: { ...client.toJSON(), dealers: extractDealersFromClient(client) },
+    });
   } catch (e) {
     console.error("Update sales client error:", e);
     return res
@@ -30928,6 +31113,250 @@ router.delete("/sales/clients/:id", async (req, res) => {
       .json({ success: false, message: "Failed to delete client" });
   }
 });
+
+router.get("/sales/clients/sample-template", async (req, res) => {
+  try {
+    const orgId = requireOrg(req, res);
+    if (!orgId) return;
+
+    const { User, StaffProfile } = sequelize.models;
+    const sampleStaff = await User.findOne({
+      where: { orgAccountId: orgId, role: "staff" },
+      include: [{ model: StaffProfile, as: "profile", required: false }],
+      order: [["id", "ASC"]],
+    });
+
+    const sampleIdentifier =
+      sampleStaff?.phone ||
+      sampleStaff?.profile?.staffId ||
+      sampleStaff?.profile?.name ||
+      "9876543210";
+
+    const { buildClientsTemplateWorkbook } = require("../utils/salesClientHelper");
+    const workbook = await buildClientsTemplateWorkbook(sampleIdentifier);
+
+    res.setHeader(
+      "Content-Type",
+      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    );
+    res.setHeader(
+      "Content-Disposition",
+      "attachment; filename=Sales_Clients_Import_Template.xlsx"
+    );
+
+    await workbook.xlsx.write(res);
+    return res.end();
+  } catch (e) {
+    console.error("Download sales clients template error:", e);
+    return res
+      .status(500)
+      .json({ success: false, message: "Failed to generate demo Excel template" });
+  }
+});
+
+router.post(
+  "/sales/clients/import",
+  (req, res, next) => uploadMemory.single("file")(req, res, next),
+  async (req, res) => {
+    try {
+      const orgId = requireOrg(req, res);
+      if (!orgId) return;
+
+      if (!req.file || !req.file.buffer) {
+        return res
+          .status(400)
+          .json({ success: false, message: "Please select an Excel (.xlsx) or CSV file to import" });
+      }
+
+      const {
+        parseClientsSpreadsheetBuffer,
+        parseDelimitedList,
+        normalizeDealersList,
+        mergeDealersIntoExtra,
+      } = require("../utils/salesClientHelper");
+
+      let parsed;
+      try {
+        parsed = await parseClientsSpreadsheetBuffer(req.file.buffer, req.file.originalname);
+      } catch (parseErr) {
+        console.error("Sales clients Excel parse error:", parseErr);
+        return res.status(400).json({
+          success: false,
+          message: "Could not read Excel file. Please use the Demo Excel (.xlsx) or .csv format.",
+        });
+      }
+
+      const { rows } = parsed;
+      if (!Array.isArray(rows) || rows.length === 0) {
+        return res.status(400).json({
+          success: false,
+          message: "No client rows found in the uploaded file",
+        });
+      }
+
+      const { Client, User, StaffProfile, ClientAssignment } = sequelize.models;
+
+      const allOrgUsers = await User.findAll({
+        where: { orgAccountId: orgId },
+        include: [{ model: StaffProfile, as: "profile", required: false }],
+      });
+
+      const staffLookup = new Map();
+      const addStaffKey = (k, userId) => {
+        const clean = String(k || "").trim().toLowerCase();
+        if (clean && !staffLookup.has(clean)) staffLookup.set(clean, Number(userId));
+      };
+
+      allOrgUsers.forEach((u) => {
+        addStaffKey(String(u.id), u.id);
+        if (u.phone) {
+          const digits = String(u.phone).replace(/\D/g, "");
+          addStaffKey(u.phone, u.id);
+          if (digits.length >= 10) addStaffKey(digits.slice(-10), u.id);
+        }
+        if (u.name) addStaffKey(u.name, u.id);
+        if (u.profile?.name) addStaffKey(u.profile.name, u.id);
+        if (u.profile?.staffId) addStaffKey(u.profile.staffId, u.id);
+      });
+
+      const existingClients = await Client.findAll({ where: { orgAccountId: orgId } });
+      const clientByKey = new Map();
+      const clientsByName = new Map();
+
+      existingClients.forEach((c) => {
+        const lname = String(c.name || "").trim().toLowerCase();
+        const cphone = String(c.phone || "").trim();
+        if (!lname) return;
+        clientByKey.set(`${lname}::${cphone}`, c);
+        if (!clientsByName.has(lname)) clientsByName.set(lname, []);
+        clientsByName.get(lname).push(c);
+      });
+
+      let createdCount = 0;
+      let updatedCount = 0;
+      let skippedCount = 0;
+      const errors = [];
+      const warnings = [];
+
+      for (const row of rows) {
+        const name = String(row.name || "").trim();
+        if (!name) {
+          skippedCount += 1;
+          errors.push(`Row ${row.rowNumber}: Client Name is required`);
+          continue;
+        }
+
+        const phone = String(row.phone || "").trim() || null;
+        const clientType = String(row.clientType || "").trim() || null;
+        const location = String(row.location || "").trim() || null;
+        const dealersList = normalizeDealersList(row.dealersRaw);
+
+        const rawStaffTokens = parseDelimitedList(row.assignedStaffRaw);
+        const matchedStaffIds = [];
+        const unmatchedStaff = [];
+
+        rawStaffTokens.forEach((tok) => {
+          const key = tok.trim().toLowerCase();
+          const digits = tok.replace(/\D/g, "");
+          const uid =
+            staffLookup.get(key) ||
+            (digits.length >= 10 ? staffLookup.get(digits.slice(-10)) : null) ||
+            null;
+          if (uid) {
+            if (!matchedStaffIds.includes(uid)) matchedStaffIds.push(uid);
+          } else {
+            unmatchedStaff.push(tok);
+          }
+        });
+
+        if (unmatchedStaff.length > 0) {
+          warnings.push(`Row ${row.rowNumber} (${name}): Staff not found - ${unmatchedStaff.join(", ")}`);
+        }
+
+        const lname = name.toLowerCase();
+        const cleanPhoneKey = phone || "";
+        let targetClient = clientByKey.get(`${lname}::${cleanPhoneKey}`) || null;
+        if (!targetClient) {
+          const sameNameList = clientsByName.get(lname) || [];
+          if (!phone && sameNameList.length === 1) {
+            targetClient = sameNameList[0];
+          } else if (phone && sameNameList.length === 1 && !sameNameList[0].phone) {
+            targetClient = sameNameList[0];
+          }
+        }
+
+        if (targetClient) {
+          const nextExtra = row.dealersRaw
+            ? mergeDealersIntoExtra(targetClient.extra, dealersList)
+            : targetClient.extra;
+
+          await targetClient.update({
+            name,
+            phone: phone ?? targetClient.phone,
+            clientType: clientType ?? targetClient.clientType,
+            location: location ?? targetClient.location,
+            extra: nextExtra,
+          });
+
+          if (matchedStaffIds.length > 0) {
+            await ClientAssignment.destroy({
+              where: { clientId: targetClient.id, orgAccountId: orgId },
+            });
+            await ClientAssignment.bulkCreate(
+              matchedStaffIds.map((staffUserId) => ({
+                clientId: targetClient.id,
+                staffUserId,
+                orgAccountId: orgId,
+              }))
+            );
+          }
+          updatedCount += 1;
+        } else {
+          const extraPayload = dealersList.length > 0 ? mergeDealersIntoExtra(null, dealersList) : null;
+          const created = await Client.create({
+            name,
+            phone,
+            clientType,
+            location,
+            extra: extraPayload,
+            orgAccountId: orgId,
+            createdBy: req.user?.id || null,
+          });
+
+          if (matchedStaffIds.length > 0) {
+            await ClientAssignment.bulkCreate(
+              matchedStaffIds.map((staffUserId) => ({
+                clientId: created.id,
+                staffUserId,
+                orgAccountId: orgId,
+              }))
+            );
+          }
+
+          clientByKey.set(`${lname}::${cleanPhoneKey}`, created);
+          if (!clientsByName.has(lname)) clientsByName.set(lname, []);
+          clientsByName.get(lname).push(created);
+          createdCount += 1;
+        }
+      }
+
+      return res.json({
+        success: true,
+        createdCount,
+        updatedCount,
+        skippedCount,
+        errors,
+        warnings,
+        message: `Imported ${createdCount + updatedCount} client(s) (${createdCount} created, ${updatedCount} updated${skippedCount ? `, ${skippedCount} skipped` : ""})`,
+      });
+    } catch (e) {
+      console.error("Import sales clients error:", e);
+      return res
+        .status(500)
+        .json({ success: false, message: "Failed to import clients Excel" });
+    }
+  }
+);
 
 // List assigned jobs with client and staff info (org-scoped)
 

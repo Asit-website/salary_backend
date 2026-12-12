@@ -1,5 +1,5 @@
 const express = require('express');
-const { Ticket, TicketHistory, User, StaffProfile } = require('../models');
+const { sequelize, Ticket, TicketHistory, TicketAssignee, User, StaffProfile } = require('../models');
 const { Op } = require('sequelize');
 const { authRequired } = require('../middleware/auth');
 const { tenantEnforce } = require('../middleware/tenant');
@@ -10,15 +10,46 @@ const router = express.Router();
 router.use(authRequired);
 router.use(tenantEnforce);
 
+function getAllocatedUserIds(body = {}) {
+    let rawIds = body.allocatedToIds;
+    if (typeof rawIds === 'string') {
+        try {
+            rawIds = JSON.parse(rawIds);
+        } catch (_) {
+            rawIds = [rawIds];
+        }
+    }
+    if (!Array.isArray(rawIds)) rawIds = rawIds !== undefined ? [rawIds] : [body.allocatedTo];
+
+    return [...new Set(rawIds.map(Number).filter(id => Number.isInteger(id) && id > 0))];
+}
+
+async function validateAllocatedUsers(userIds, orgAccountId) {
+    if (userIds.length === 0) return false;
+    const count = await User.count({
+        where: {
+            id: { [Op.in]: userIds },
+            orgAccountId
+        }
+    });
+    return count === userIds.length;
+}
+
 // List tickets (both assigned to me and created by me)
 router.get('/my', async (req, res) => {
     try {
+        const assignedRows = await TicketAssignee.findAll({
+            where: { userId: req.user.id },
+            attributes: ['ticketId']
+        });
+        const assignedTicketIds = assignedRows.map(row => row.ticketId);
         const tickets = await Ticket.findAll({
             where: {
                 orgAccountId: req.tenantOrgAccountId,
                 [Op.or]: [
                     { allocatedBy: req.user.id },
-                    { allocatedTo: req.user.id }
+                    { allocatedTo: req.user.id },
+                    ...(assignedTicketIds.length ? [{ id: { [Op.in]: assignedTicketIds } }] : [])
                 ]
             },
             include: [
@@ -32,6 +63,13 @@ router.get('/my', async (req, res) => {
                     model: User,
                     as: 'assignee',
                     attributes: ['id'],
+                    include: [{ model: StaffProfile, as: 'profile', attributes: ['name'] }]
+                },
+                {
+                    model: User,
+                    as: 'assignedStaff',
+                    attributes: ['id'],
+                    through: { attributes: [] },
                     include: [{ model: StaffProfile, as: 'profile', attributes: ['name'] }]
                 },
                 {
@@ -69,12 +107,15 @@ function cleanPriority(raw) {
 // Create ticket
 router.post('/', upload.single('attachment'), async (req, res) => {
     try {
-        const { allocatedTo, title, description, priority, dueDate, ticketId } = req.body || {};
+        const { title, description, priority, dueDate, ticketId } = req.body || {};
         const cleanTitle = title ? String(title).trim() : '';
-        const assigneeId = Number(allocatedTo);
+        const assigneeIds = getAllocatedUserIds(req.body);
 
-        if (!cleanTitle || !Number.isFinite(assigneeId) || assigneeId <= 0) {
-            return res.status(400).json({ success: false, message: 'Title and Assignee are required' });
+        if (!cleanTitle || assigneeIds.length === 0) {
+            return res.status(400).json({ success: false, message: 'Title and at least one assignee are required' });
+        }
+        if (!(await validateAllocatedUsers(assigneeIds, req.tenantOrgAccountId))) {
+            return res.status(400).json({ success: false, message: 'One or more selected staff members are invalid' });
         }
 
         const finalTicketId = ticketId && String(ticketId).trim()
@@ -89,7 +130,7 @@ router.post('/', upload.single('attachment'), async (req, res) => {
         const ticketData = {
             orgAccountId: req.tenantOrgAccountId,
             allocatedBy: req.user.id,
-            allocatedTo: assigneeId,
+            allocatedTo: assigneeIds[0],
             title: cleanTitle,
             ticketId: finalTicketId,
             description: description ? String(description).trim() : '',
@@ -103,14 +144,17 @@ router.post('/', upload.single('attachment'), async (req, res) => {
             ticketData.attachment = '/uploads/' + req.file.filename;
         }
 
-        const ticket = await Ticket.create(ticketData);
-
-        await TicketHistory.create({
-            ticketId: ticket.id,
-            updatedById: req.user.id,
-            oldStatus: 'NONE',
-            newStatus: 'SCHEDULE',
-            remarks: 'Ticket created via app'
+        const ticket = await sequelize.transaction(async transaction => {
+            const createdTicket = await Ticket.create(ticketData, { transaction });
+            await createdTicket.setAssignedStaff(assigneeIds, { transaction });
+            await TicketHistory.create({
+                ticketId: createdTicket.id,
+                updatedById: req.user.id,
+                oldStatus: 'NONE',
+                newStatus: 'SCHEDULE',
+                remarks: 'Ticket created via app'
+            }, { transaction });
+            return createdTicket;
         });
 
         res.status(201).json(ticket);
@@ -168,10 +212,18 @@ router.patch('/:id', upload.single('attachment'), async (req, res) => {
             return res.status(403).json({ success: false, message: 'Ticket is closed and cannot be edited' });
         }
 
-        const { title, description, priority, dueDate, allocatedTo, ticketId } = req.body || {};
+        const { title, description, priority, dueDate, ticketId } = req.body || {};
         const oldStatus = ticket.status;
         const cleanTitle = title ? String(title).trim() : ticket.title;
-        const assigneeId = allocatedTo ? Number(allocatedTo) : ticket.allocatedTo;
+        const assigneeIds = req.body?.allocatedToIds !== undefined || req.body?.allocatedTo !== undefined
+            ? getAllocatedUserIds(req.body)
+            : [Number(ticket.allocatedTo)];
+        if (assigneeIds.length === 0) {
+            return res.status(400).json({ success: false, message: 'Please select at least one staff member' });
+        }
+        if (!(await validateAllocatedUsers(assigneeIds, req.tenantOrgAccountId))) {
+            return res.status(400).json({ success: false, message: 'One or more selected staff members are invalid' });
+        }
 
         let nextTicketId = ticket.ticketId;
         if (ticketId && String(ticketId).trim() && String(ticketId).trim() !== ticket.ticketId) {
@@ -190,21 +242,23 @@ router.patch('/:id', upload.single('attachment'), async (req, res) => {
             description: description !== undefined ? String(description).trim() : ticket.description,
             priority: priority ? cleanPriority(priority) : ticket.priority,
             dueDate: dueDate !== undefined ? cleanDueDate(dueDate) : ticket.dueDate,
-            allocatedTo: Number.isFinite(assigneeId) && assigneeId > 0 ? assigneeId : ticket.allocatedTo,
+            allocatedTo: assigneeIds[0],
             updatedBy: req.user.id
         };
         if (req.file) {
             updateData.attachment = '/uploads/' + req.file.filename;
         }
 
-        await ticket.update(updateData);
-
-        await TicketHistory.create({
-            ticketId: ticket.id,
-            updatedById: req.user.id,
-            oldStatus,
-            newStatus: oldStatus,
-            remarks: 'Ticket details updated via app'
+        await sequelize.transaction(async transaction => {
+            await ticket.update(updateData, { transaction });
+            await ticket.setAssignedStaff(assigneeIds, { transaction });
+            await TicketHistory.create({
+                ticketId: ticket.id,
+                updatedById: req.user.id,
+                oldStatus,
+                newStatus: oldStatus,
+                remarks: 'Ticket details updated via app'
+            }, { transaction });
         });
 
         res.json(ticket);

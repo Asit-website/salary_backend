@@ -30,6 +30,17 @@ const {
 } = require('../models');
 
 const router = express.Router();
+const { extractDealersFromClient } = require('../utils/salesClientHelper');
+
+function serializeJobWithClientDealers(row) {
+  if (!row) return row;
+  const obj = typeof row.toJSON === 'function' ? row.toJSON() : { ...row };
+  if (obj.client) {
+    obj.client = { ...obj.client, dealers: extractDealersFromClient(obj.client) };
+  }
+  return obj;
+}
+
 
 async function sendSmsViaGateway({ phoneE164, code, text }) {
   try {
@@ -690,7 +701,7 @@ router.get('/assigned-jobs', async (req, res) => {
       if (!c) return true; // No client linked, show the job
       return c.active !== false; // Only show if client is active
     });
-    return res.json({ success: true, jobs: filtered });
+    return res.json({ success: true, jobs: filtered.map(serializeJobWithClientDealers) });
   } catch (e) {
     return res.status(500).json({ success: false, message: 'Failed to load assigned jobs' });
   }
@@ -711,7 +722,7 @@ router.get('/assigned_jobs', async (req, res) => {
       if (!c) return true;
       return c.active !== false;
     });
-    return res.json({ success: true, jobs: filtered });
+    return res.json({ success: true, jobs: filtered.map(serializeJobWithClientDealers) });
   } catch (e) {
     return res.status(500).json({ success: false, message: 'Failed to load assigned jobs' });
   }
@@ -849,7 +860,7 @@ router.get('/assigned-jobs/:id', async (req, res) => {
     const id = Number(req.params.id);
     const row = await AssignedJob.findByPk(id, { include: [{ model: Client, as: 'client' }] });
     if (!row || row.staffUserId !== req.user.id) return res.status(404).json({ success: false, message: 'Not found' });
-    return res.json({ success: true, job: row });
+    return res.json({ success: true, job: serializeJobWithClientDealers(row) });
   } catch (e) {
     return res.status(500).json({ success: false, message: 'Failed to load job' });
   }
@@ -861,7 +872,7 @@ router.get('/assigned_jobs/:id', async (req, res) => {
     const id = Number(req.params.id);
     const row = await AssignedJob.findByPk(id, { include: [{ model: Client, as: 'client' }] });
     if (!row || row.staffUserId !== req.user.id) return res.status(404).json({ success: false, message: 'Not found' });
-    return res.json({ success: true, job: row });
+    return res.json({ success: true, job: serializeJobWithClientDealers(row) });
   } catch (e) {
     return res.status(500).json({ success: false, message: 'Failed to load job' });
   }
@@ -1164,6 +1175,7 @@ router.get('/my-clients', async (req, res) => {
       phone: c.phone,
       clientType: c.clientType || null,
       location: c.location || null,
+      dealers: extractDealersFromClient(c),
     }));
 
     return res.json({ success: true, clients });

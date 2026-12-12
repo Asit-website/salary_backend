@@ -95,6 +95,7 @@ const defineActivityTitle = require('./ActivityTitle');
 const defineMeeting = require('./Meeting');
 const defineMeetingAttendee = require('./MeetingAttendee');
 const defineTicket = require('./Ticket');
+const defineTicketAssignee = require('./TicketAssignee');
 const defineTaskObserverMapping = require('./TaskObserverMapping');
 const defineActivityHistory = require('./ActivityHistory');
 const defineMeetingHistory = require('./MeetingHistory');
@@ -252,6 +253,7 @@ const ActivityTitle = defineActivityTitle(sequelize);
 const Meeting = defineMeeting(sequelize);
 const MeetingAttendee = defineMeetingAttendee(sequelize);
 const Ticket = defineTicket(sequelize);
+const TicketAssignee = defineTicketAssignee(sequelize);
 const TaskObserverMapping = defineTaskObserverMapping(sequelize);
 const ActivityHistory = defineActivityHistory(sequelize);
 const MeetingHistory = defineMeetingHistory(sequelize);
@@ -827,6 +829,8 @@ User.hasMany(Ticket, { foreignKey: 'allocatedBy', as: 'createdTickets' });
 Ticket.belongsTo(User, { foreignKey: 'allocatedBy', as: 'creator' });
 User.hasMany(Ticket, { foreignKey: 'allocatedTo', as: 'assignedTickets' });
 Ticket.belongsTo(User, { foreignKey: 'allocatedTo', as: 'assignee' });
+Ticket.belongsToMany(User, { through: TicketAssignee, as: 'assignedStaff', foreignKey: 'ticketId', otherKey: 'userId' });
+User.belongsToMany(Ticket, { through: TicketAssignee, as: 'ticketsAssignedTo', foreignKey: 'userId', otherKey: 'ticketId' });
 OrgAccount.hasMany(Ticket, { foreignKey: 'orgAccountId', as: 'tickets' });
 Ticket.belongsTo(OrgAccount, { foreignKey: 'orgAccountId', as: 'orgAccount' });
 User.hasMany(Ticket, { foreignKey: 'updatedBy', as: 'updatedTickets' });
@@ -1228,6 +1232,7 @@ module.exports = {
   OrderItem,
   Ticket,
   TicketHistory,
+  TicketAssignee,
   Asset,
   OrderProduct,
   StaffOrderProduct,
