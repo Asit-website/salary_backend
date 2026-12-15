@@ -235,7 +235,7 @@ function buildRowObject({ line, user, otMeta, advancesInMonth, monthKey, generat
       s.payableDays !== undefined
         ? Number(s.payableDays || 0)
         : Number(s.present || 0) + Number(s.weeklyOff || 0) + Number(s.holidays || 0) + Number(s.half || 0) * 0.5,
-    otDays: Number(otMeta.otDays || 0),
+    otDays: Number(otMeta.otDays || 0) + Number(s.woHolidayExtraDays || 0),
     otHours: Number((Number(otMeta.otMinutes || 0) / 60).toFixed(2)),
     basicRate: Number(user?.basicSalary || 0),
     grossPay: Number(t.grossSalary || 0),

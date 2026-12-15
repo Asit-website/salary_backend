@@ -156,7 +156,7 @@ async function computeOvertimeMeta({ userId, monthKey, overtimeBaseSalary, orgAc
   const { start, endKey, end } = getMonthRange(monthKey);
   const rows = await Attendance.findAll({
     where: { userId, date: { [Op.gte]: start, [Op.lte]: endKey } },
-    attributes: ['id', 'userId', 'orgAccountId', 'overtimeMinutes', 'overtimeAmount', 'date', 'status'],
+    attributes: ['id', 'userId', 'orgAccountId', 'overtimeMinutes', 'overtimeAmount', 'overtimeRuleId', 'totalWorkHours', 'punchedInAt', 'punchedOutAt', 'date', 'status'],
     order: [['date', 'ASC']]
   });
   const daysInMonth = Number(end.getDate() || 30);
@@ -191,7 +191,7 @@ async function computeOvertimeMeta({ userId, monthKey, overtimeBaseSalary, orgAc
     }
 
     if (forceRecalc || (otAmount <= 0 && otMinutes > 0)) {
-      const result = await calculateOvertime(row, orgAccount, daysForRate);
+      const result = await calculateOvertime(row, orgAccount, daysForRate, row.punchedOutAt);
       otAmount = Number(result?.overtimeAmount || 0);
       otMinutes = Number(result?.overtimeMinutes || otMinutes);
     }
@@ -1377,6 +1377,7 @@ async function calculateSalary(userId, monthKey, options = {}) {
 
   // Classify calendar days (for current month, only count till today)
   let present = 0, actualPresent = 0, half = 0, leave = 0, paidLeaveCount = 0, unpaidLeave = 0, weeklyOffCount = 0, holidaysCount = 0, absent = 0, woHolidayExtraDays = 0, workedHolidayDays = 0, workedWeeklyOffDays = 0;
+  let multiplierBreakdown = [];
   let paidLeaveDates = [];
   const daysInMonth = end.getDate();
   const daysForRate = settingsPayableDays > 0 ? settingsPayableDays : daysInMonth;
@@ -1442,6 +1443,14 @@ async function calculateSalary(userId, monthKey, options = {}) {
           present += 1;
           actualPresent += 1;
           woHolidayExtraDays += 1;
+          multiplierBreakdown.push({
+            date: key,
+            type: 'Holiday',
+            multiplier: 'Extra Day',
+            addedUnits: 1,
+            baseUnits: 1,
+            status: s,
+          });
         } else if (extraObj.woHolidayAsOt) {
           holidaysCount += 1;
         } else {
@@ -1449,6 +1458,15 @@ async function calculateSalary(userId, monthKey, options = {}) {
           present += mult;
           fl.appendFileSync('payroll_debug.log', `[${new Date().toISOString()}] [User ${u.id}] Date ${key}: HOLIDAY PRESENT. Multiplier=${mult}. New Present Total=${present}\n`);
           actualPresent += 1;
+          const added = mult > 1 ? mult - 1 : 0;
+          multiplierBreakdown.push({
+            date: key,
+            type: 'Holiday',
+            multiplier: `${mult}x`,
+            addedUnits: added,
+            baseUnits: 1,
+            status: s,
+          });
         }
       }
       else if (isWO) {
@@ -1458,6 +1476,14 @@ async function calculateSalary(userId, monthKey, options = {}) {
           present += 1;
           actualPresent += 1;
           woHolidayExtraDays += 1;
+          multiplierBreakdown.push({
+            date: key,
+            type: 'Weekly Off',
+            multiplier: 'Extra Day',
+            addedUnits: 1,
+            baseUnits: 1,
+            status: s,
+          });
         } else if (extraObj.woHolidayAsOt) {
           weeklyOffCount += 1;
         } else {
@@ -1465,6 +1491,15 @@ async function calculateSalary(userId, monthKey, options = {}) {
           present += mult;
           fl.appendFileSync('payroll_debug.log', `[${new Date().toISOString()}] [User ${u.id}] Date ${key}: WEEKLY_OFF PRESENT. Multiplier=${mult}. New Present Total=${present}\n`);
           actualPresent += 1;
+          const added = mult > 1 ? mult - 1 : 0;
+          multiplierBreakdown.push({
+            date: key,
+            type: 'Weekly Off',
+            multiplier: `${mult}x`,
+            addedUnits: added,
+            baseUnits: 1,
+            status: s,
+          });
         }
       }
       else {
@@ -1500,12 +1535,29 @@ async function calculateSalary(userId, monthKey, options = {}) {
           present += 0.5;
           actualPresent += 0.5;
           woHolidayExtraDays += 0.5;
+          multiplierBreakdown.push({
+            date: key,
+            type: 'Holiday',
+            multiplier: 'Extra Day',
+            addedUnits: 0.5,
+            baseUnits: 0.5,
+            status: s,
+          });
         } else if (extraObj.woHolidayAsOt) {
           holidaysCount += 1;
         } else {
-          let val = 0.5 * (rule?.holidayMultiplier || 1);
+          const mult = (rule?.holidayMultiplier || 1);
+          let val = 0.5 * mult;
           present += val;
           actualPresent += 0.5;
+          multiplierBreakdown.push({
+            date: key,
+            type: 'Holiday',
+            multiplier: `${mult}x`,
+            addedUnits: (mult - 1) * 0.5 + 0.5,
+            baseUnits: 0.5,
+            status: s,
+          });
         }
       }
       else if (isWO) {
@@ -1515,12 +1567,29 @@ async function calculateSalary(userId, monthKey, options = {}) {
           present += 0.5;
           actualPresent += 0.5;
           woHolidayExtraDays += 0.5;
+          multiplierBreakdown.push({
+            date: key,
+            type: 'Weekly Off',
+            multiplier: 'Extra Day',
+            addedUnits: 0.5,
+            baseUnits: 0.5,
+            status: s,
+          });
         } else if (extraObj.woHolidayAsOt) {
           weeklyOffCount += 1;
         } else {
-          let val = 0.5 * (rule?.weeklyOffMultiplier || 1);
+          const mult = (rule?.weeklyOffMultiplier || 1);
+          let val = 0.5 * mult;
           present += val;
           actualPresent += 0.5;
+          multiplierBreakdown.push({
+            date: key,
+            type: 'Weekly Off',
+            multiplier: `${mult}x`,
+            addedUnits: (mult - 1) * 0.5 + 0.5,
+            baseUnits: 0.5,
+            status: s,
+          });
         }
       }
       else {
@@ -1594,11 +1663,12 @@ async function calculateSalary(userId, monthKey, options = {}) {
   const isFixedDaysMode = ['every_30', 'every_28', 'every_26'].includes(coercedSettings.payableDaysMode);
   const fixedCalcRule = coercedSettings.fixedDaysCalcRule || coercedSettings.thirtyDaysCalcRule || 'deduct_extra_days';
 
-  let computedPayableUnits = payableUnits;
-  let extraHolidayWoBenefit = 0;
   const totalBaseEarnings = Object.values(earnings || {}).reduce((s, v) => s + (Number(v) || 0), 0);
   const baseGross = Number(u.grossSalary) > 0 ? Number(u.grossSalary) : (Number(sd.grossSalary) > 0 ? Number(sd.grossSalary) : totalBaseEarnings);
   const dailySalary = daysForRate > 0 ? (baseGross / daysForRate) : (baseGross / 30);
+
+  let computedPayableUnits = payableUnits;
+  let extraHolidayWoBenefit = 0;
 
   if (isFixedDaysMode) {
     if (fixedCalcRule === 'actual_earned_days') {
@@ -2227,7 +2297,7 @@ async function calculateSalary(userId, monthKey, options = {}) {
     },
     attendanceSummary: {
       present: actualPresent, half, leave, paidLeave: paidLeaveCount, paidLeaveDates,
-      absent, weeklyOff: weeklyOffCount, holidays: holidaysCount, ratio, woHolidayExtraDays,
+      absent, weeklyOff: weeklyOffCount, holidays: holidaysCount, ratio, woHolidayExtraDays, multiplierBreakdown,
       excludedWeeklyOffDates: Array.from(weekExclusions),
       sandwichExclusions: {
         woSandwichExclusions: Array.from(woSandwichExclusions),

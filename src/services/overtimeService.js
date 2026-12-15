@@ -518,18 +518,36 @@ async function calculateOvertime(params, orgAccountArg, daysInMonthArg = 30, now
     try { sv = typeof user.salaryValues === 'string' ? JSON.parse(user.salaryValues) : user.salaryValues; } catch (e) { sv = {}; }
   }
 
+  const sumSvValues = (obj) =>
+    Object.entries(obj || {}).reduce((sum, [k, v]) => {
+      if (k.startsWith('EXPENSE:') || k === 'expense_reimbursement' || k === 'overtime_pay' || k === 'early_overtime_pay' || k === 'OT_PAYABLE_DAYS') {
+        return sum;
+      }
+      return sum + (Number(v) || 0);
+    }, 0);
+
+  const monthKeyForSv = dateKey ? String(dateKey).substring(0, 7) : null;
+  const monthSv = (monthKeyForSv && sv && typeof sv[monthKeyForSv] === 'object') ? sv[monthKeyForSv] : null;
+  const svEarnings = monthSv?.earnings || sv?.earnings;
+  const svIncentives = monthSv?.incentives || sv?.incentives;
+  const svTotal = sumSvValues(svEarnings) + sumSvValues(svIncentives);
+
   let baseSalary = 0;
   if (finalRule.calculateOnGross) {
-    // Use Gross Salary if enabled
-    baseSalary = Number(user?.grossSalary || 0) || Number(sv?.gross_salary || sv?.GROSS_SALARY || 0);
-    // Fallback to total earnings if gross is 0
+    // Prefer live component sum from salaryValues (matches payroll module), then flat grossSalary/totalEarnings
+    baseSalary = svTotal > 0
+      ? svTotal
+      : (Number(user?.grossSalary || 0)
+        || Number(sv?.gross_salary || sv?.GROSS_SALARY || sv?.grossSalary || 0)
+        || Number(user?.totalEarnings || 0)
+        || Number(sv?.total_earnings || sv?.TOTAL_EARNINGS || 0));
     if (baseSalary <= 0) {
-      baseSalary = Number(user?.totalEarnings || 0) || Number(sv?.total_earnings || sv?.TOTAL_EARNINGS || 0);
+      baseSalary = Number(user?.basicSalary || 0) + Number(user?.da || 0);
     }
   } else {
-    // Default: Basic + DA
-    const basic = Number(user?.basicSalary || 0) || Number(sv?.earnings?.basic_salary || sv?.earnings?.BASIC_SALARY || 0);
-    const da = Number(user?.da || 0) || Number(sv?.earnings?.da || sv?.earnings?.DA || 0);
+    // Default: Basic + DA (check month-wise salaryValues first, then user columns/global salaryValues)
+    const basic = Number(svEarnings?.basic_salary || svEarnings?.BASIC_SALARY || svEarnings?.['BASIC SALARY'] || svEarnings?.basicSalary || 0) || Number(user?.basicSalary || 0);
+    const da = Number(svEarnings?.da || svEarnings?.DA || svEarnings?.['DA SALARY'] || svEarnings?.daSalary || 0) || Number(user?.da || 0);
     baseSalary = basic + da;
   }
 

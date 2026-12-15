@@ -5729,6 +5729,7 @@ router.get("/payroll/:cycleId/salary-register-excel", async (req, res) => {
       earlyOvertimePay: "EARLY OT",
       fooding: "FOODING",
       special_allowance: "SPECIAL ALLOW.",
+      OT_PAYABLE_DAYS: "OT PAYABLE DAYS",
       ot_payable_days: "OT PAYABLE DAYS",
       holiday_wo_benefit: "OT PAYABLE DAYS",
       travel_allowance: "TRAVEL ALLOW.",
@@ -5840,7 +5841,9 @@ router.get("/payroll/:cycleId/salary-register-excel", async (req, res) => {
       }
       if (key === "sl" || intColKeys.has(key)) {
         cell.alignment = { horizontal: "center", vertical: "middle" };
-        if (typeof cell.value === "number" && key !== "sl") cell.numFmt = "0";
+        if (typeof cell.value === "number" && key !== "sl") {
+          cell.numFmt = Number.isInteger(cell.value) ? "0" : "0.##";
+        }
         return;
       }
       if (key === "otHours" && typeof cell.value === "number") {
@@ -6086,7 +6089,7 @@ router.get("/payroll/:cycleId/salary-register-excel", async (req, res) => {
                 Number(s.weeklyOff || 0) +
                 Number(s.holidays || 0) +
                 Number(s.half || 0) * 0.5,
-          otDays: Number(otMeta.otDays || 0),
+          otDays: Number(otMeta.otDays || 0) + Number(s.woHolidayExtraDays || 0),
           otHours: Number((Number(otMeta.otMinutes || 0) / 60).toFixed(2)),
           basicRate: Number(u?.basicSalary || 0),
           grossPay: Number(t.grossSalary || 0),
@@ -6425,6 +6428,7 @@ router.get("/payroll/salary-register-template-wise-excel", async (req, res) => {
         earlyOvertimePay: "EARLY OT",
         fooding: "FOODING",
         special_allowance: "SPECIAL ALLOW.",
+      OT_PAYABLE_DAYS: "OT PAYABLE DAYS",
       ot_payable_days: "OT PAYABLE DAYS",
       holiday_wo_benefit: "OT PAYABLE DAYS",
         travel_allowance: "TRAVEL ALLOW.",
@@ -6642,7 +6646,7 @@ router.get("/payroll/salary-register-template-wise-excel", async (req, res) => {
                 Number(s.weeklyOff || 0) +
                 Number(s.holidays || 0) +
                 Number(s.half || 0) * 0.5,
-          otDays: Number(otMeta.otDays || 0),
+          otDays: Number(otMeta.otDays || 0) + Number(s.woHolidayExtraDays || 0),
           otHours: Number((Number(otMeta.otMinutes || 0) / 60).toFixed(2)),
           basicRate: Number(u?.basicSalary || 0),
           grossPay: Number(t.grossSalary || 0),
@@ -9106,6 +9110,14 @@ router.post("/payroll/:cycleId/compute", async (req, res) => {
               present += 1;
               actualPresent += 1;
               woHolidayExtraDays += 1;
+              multiplierBreakdown.push({
+                date: key,
+                type: isH ? "Holiday" : "Weekly Off",
+                multiplier: "Extra Day",
+                addedUnits: 1,
+                baseUnits: 1, // Full day present
+                status: s,
+              });
             } else if (extraObj.woHolidayAsOt) {
               if (isH) holidays += 1;
               else weeklyOff += 1;
@@ -9167,6 +9179,14 @@ router.post("/payroll/:cycleId/compute", async (req, res) => {
               present += 0.5;
               actualPresent += 0.5;
               woHolidayExtraDays += 0.5;
+              multiplierBreakdown.push({
+                date: key,
+                type: isH ? "Holiday" : "Weekly Off",
+                multiplier: "Extra Day",
+                addedUnits: 0.5,
+                baseUnits: 0.5,
+                status: s,
+              });
             } else if (extraObj.woHolidayAsOt) {
               if (isH) holidays += 1;
               else weeklyOff += 1;
@@ -9496,7 +9516,25 @@ router.post("/payroll/:cycleId/compute", async (req, res) => {
       let totalOvertimeMinutes = 0;
 
       try {
+        const { StaffOvertimeAssignment } = require("../models");
+        const staffOtAssignments = await StaffOvertimeAssignment.findAll({
+          where: {
+            userId: u.id,
+            orgAccountId: orgId,
+            effectiveFrom: { [Op.lte]: endKey },
+          },
+          order: [
+            ["effectiveFrom", "ASC"],
+            ["id", "ASC"],
+          ],
+        });
+
         for (const a of atts) {
+          const aDateKey = toDateKey(a.date);
+          const otAssignment = staffOtAssignments
+            .filter((asg) => String(asg.effectiveFrom || "").slice(0, 10) <= aDateKey)
+            .pop();
+
           // Check if this specific record has a rule, OR if there's a global/assigned rule to use
           const effectiveRuleId =
             a.overtimeRuleId ||
@@ -18962,6 +19000,9 @@ router.get("/attendance/month", async (req, res) => {
         date: r.date,
         checkIn: toTime(r.punchedInAt),
         checkOut: toTime(r.punchedOutAt),
+        punchedInAt: r.punchedInAt,
+        punchedOutAt: r.punchedOutAt,
+        totalWorkHours: Number(r.totalWorkHours || 0),
         status,
         punchInPhotoUrl: r.punchInPhotoUrl,
         punchOutPhotoUrl: r.punchOutPhotoUrl,
@@ -19118,6 +19159,9 @@ router.get("/staff/:id/attendance", async (req, res) => {
         date: r.date,
         checkIn: toTime(r.punchedInAt),
         checkOut: toTime(r.punchedOutAt),
+        punchedInAt: r.punchedInAt,
+        punchedOutAt: r.punchedOutAt,
+        totalWorkHours: workHours,
         status,
         user: { name: r.user?.profile?.name || null },
         staffProfile: {
@@ -22238,6 +22282,20 @@ router.put("/salary/esi-as-ta-bulk", async (req, res) => {
   }
 });
 
+const parseStaffProfileExtra = (rawExtra) => {
+  let cur = rawExtra;
+  while (typeof cur === "string") {
+    try {
+      const parsed = JSON.parse(cur);
+      if (parsed === cur) break;
+      cur = parsed;
+    } catch (_) {
+      break;
+    }
+  }
+  return cur && typeof cur === "object" && !Array.isArray(cur) ? { ...cur } : {};
+};
+
 router.get("/salary/wo-holiday-as-ot", async (req, res) => {
   try {
     const orgId = requireOrg(req, res);
@@ -22251,12 +22309,7 @@ router.get("/salary/wo-holiday-as-ot", async (req, res) => {
     });
 
     const rows = staff.map((u) => {
-      let extraObj = {};
-      if (u.profile?.extra) {
-        try {
-          extraObj = typeof u.profile.extra === 'string' ? JSON.parse(u.profile.extra) : u.profile.extra;
-        } catch (e) {}
-      }
+      const extraObj = parseStaffProfileExtra(u.profile?.extra);
       return {
         userId: u.id,
         staffId: u.profile?.staffId || null,
@@ -22274,10 +22327,7 @@ router.get("/salary/wo-holiday-as-ot", async (req, res) => {
     let graceMinutes = 0;
     let minWorkHours = 0;
     if (org && org.extra) {
-      let extra = org.extra;
-      if (typeof extra === "string") {
-        try { extra = JSON.parse(extra); } catch (e) { extra = {}; }
-      }
+      const extra = parseStaffProfileExtra(org.extra);
       graceMinutes = Number(extra?.woHolidayAsOtGrace || 0);
       minWorkHours = Number(extra?.woHolidayMinWorkHours || 0);
     }
@@ -22299,35 +22349,67 @@ router.put("/salary/wo-holiday-as-ot-bulk", async (req, res) => {
     const { OrgAccount } = require("../models");
     const org = await OrgAccount.findByPk(orgId);
     if (org) {
-      let extra = org.extra || {};
-      if (typeof extra === "string") {
-        try { extra = JSON.parse(extra); } catch (e) { extra = {}; }
-      }
+      const extra = parseStaffProfileExtra(org.extra);
       if (req.body?.graceMinutes !== undefined) {
         extra.woHolidayAsOtGrace = Number(req.body.graceMinutes || 0);
       }
       if (req.body?.minWorkHours !== undefined) {
         extra.woHolidayMinWorkHours = Number(req.body.minWorkHours || 0);
       }
-      await org.update({ extra });
+      org.set("extra", extra);
+      org.changed("extra", true);
+      await org.save();
     }
 
     const updated = [];
 
     if (Array.isArray(req.body?.updates)) {
-      for (const u of req.body.updates) {
-        const p = await StaffProfile.findOne({ where: { userId: Number(u.userId), orgAccountId: orgId } });
-        if (p) {
-          let extra = {};
-          if (p.extra) {
-            try {
-              extra = typeof p.extra === 'string' ? JSON.parse(p.extra) : p.extra;
-            } catch (e) {}
-          }
+      const reqIds = Array.from(
+        new Set(
+          req.body.updates
+            .map((u) => Number(u?.userId))
+            .filter((n) => Number.isFinite(n) && n > 0),
+        ),
+      );
+      if (reqIds.length > 0) {
+        const validUsers = await User.findAll({
+          where: { id: { [Op.in]: reqIds }, orgAccountId: orgId, role: "staff" },
+          attributes: ["id"],
+        });
+        const validSet = new Set(validUsers.map((u) => Number(u.id)));
+        const existingProfiles = await StaffProfile.findAll({
+          where: { userId: { [Op.in]: Array.from(validSet) } },
+        });
+        const profileByUserId = new Map(
+          existingProfiles.map((p) => [Number(p.userId), p]),
+        );
+
+        for (const u of req.body.updates) {
+          const uid = Number(u?.userId);
+          if (!validSet.has(uid)) continue;
+          let p = profileByUserId.get(uid);
+          const extra = parseStaffProfileExtra(p?.extra);
           if (u.woHolidayAsOt !== undefined) extra.woHolidayAsOt = !!u.woHolidayAsOt;
           if (u.woHolidayAsExtraDay !== undefined) extra.woHolidayAsExtraDay = !!u.woHolidayAsExtraDay;
-          await p.update({ extra });
-          updated.push({ userId: p.userId, woHolidayAsOt: extra.woHolidayAsOt, woHolidayAsExtraDay: extra.woHolidayAsExtraDay });
+
+          if (p) {
+            p.set("extra", extra);
+            p.changed("extra", true);
+            if (!p.orgAccountId) p.set("orgAccountId", orgId);
+            await p.save();
+          } else {
+            p = await StaffProfile.create({
+              userId: uid,
+              orgAccountId: orgId,
+              extra,
+            });
+            profileByUserId.set(uid, p);
+          }
+          updated.push({
+            userId: uid,
+            woHolidayAsOt: !!extra.woHolidayAsOt,
+            woHolidayAsExtraDay: !!extra.woHolidayAsExtraDay,
+          });
         }
       }
     } else {
@@ -22341,23 +22423,44 @@ router.put("/salary/wo-holiday-as-ot-bulk", async (req, res) => {
           .status(400)
           .json({ success: false, message: "userIds required" });
 
-      const profiles = await StaffProfile.findAll({
-        where: { userId: userIds, orgAccountId: orgId },
+      const validUsers = await User.findAll({
+        where: { id: { [Op.in]: userIds }, orgAccountId: orgId, role: "staff" },
+        attributes: ["id"],
       });
+      const validIds = validUsers.map((u) => Number(u.id));
+      const profiles = validIds.length
+        ? await StaffProfile.findAll({
+            where: { userId: { [Op.in]: validIds } },
+          })
+        : [];
+      const profileByUserId = new Map(
+        profiles.map((p) => [Number(p.userId), p]),
+      );
       const woHolidayAsOt = req.body?.woHolidayAsOt;
       const woHolidayAsExtraDay = req.body?.woHolidayAsExtraDay;
 
-      for (const p of profiles) {
-        let extra = {};
-        if (p.extra) {
-          try {
-            extra = typeof p.extra === 'string' ? JSON.parse(p.extra) : p.extra;
-          } catch (e) {}
-        }
+      for (const uid of validIds) {
+        let p = profileByUserId.get(uid);
+        const extra = parseStaffProfileExtra(p?.extra);
         if (woHolidayAsOt !== undefined) extra.woHolidayAsOt = !!woHolidayAsOt;
         if (woHolidayAsExtraDay !== undefined) extra.woHolidayAsExtraDay = !!woHolidayAsExtraDay;
-        await p.update({ extra });
-        updated.push({ userId: p.userId, woHolidayAsOt: extra.woHolidayAsOt, woHolidayAsExtraDay: extra.woHolidayAsExtraDay });
+        if (p) {
+          p.set("extra", extra);
+          p.changed("extra", true);
+          if (!p.orgAccountId) p.set("orgAccountId", orgId);
+          await p.save();
+        } else {
+          p = await StaffProfile.create({
+            userId: uid,
+            orgAccountId: orgId,
+            extra,
+          });
+        }
+        updated.push({
+          userId: uid,
+          woHolidayAsOt: !!extra.woHolidayAsOt,
+          woHolidayAsExtraDay: !!extra.woHolidayAsExtraDay,
+        });
       }
     }
 
@@ -22365,23 +22468,25 @@ router.put("/salary/wo-holiday-as-ot-bulk", async (req, res) => {
     const recalculateFrom = req.body?.recalculateFrom;
     if (recalculateFrom) {
       const today = require("dayjs")().format("YYYY-MM-DD");
-      const activeUserIds = updated.map(u => u.userId);
+      const activeUserIds = updated.map((u) => u.userId);
       if (activeUserIds.length > 0) {
         const automationRecalculationService = require("../services/automationRecalculationService");
-        Promise.all(
-          activeUserIds.map(userId =>
-            automationRecalculationService.recalculateAttendance(
-              userId,
-              orgId,
-              recalculateFrom,
-              today
-            ).catch(err => {
-              console.error(`[WoHolidayRecalc] Error recalculating for user ${userId}:`, err.message);
-            })
-          )
-        ).then(() => {
+        (async () => {
+          const chunkSize = 5;
+          for (let i = 0; i < activeUserIds.length; i += chunkSize) {
+            const batch = activeUserIds.slice(i, i + chunkSize);
+            await Promise.all(
+              batch.map((userId) =>
+                automationRecalculationService
+                  .recalculateAttendance(userId, orgId, recalculateFrom, today)
+                  .catch((err) => {
+                    console.error(`[WoHolidayRecalc] Error recalculating for user ${userId}:`, err.message);
+                  }),
+              ),
+            );
+          }
           console.log(`[WoHolidayRecalc] Completed background recalculation for ${activeUserIds.length} users starting from ${recalculateFrom}`);
-        }).catch(err => {
+        })().catch((err) => {
           console.error(`[WoHolidayRecalc] Background recalculation failed:`, err.message);
         });
       }
