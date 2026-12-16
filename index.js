@@ -193,6 +193,17 @@ app.use((req, res) => {
   res.status(404).json({ success: false, message: `Route ${req.originalUrl} not found` });
 });
 
+// JSON Error Handler (including Multer file size / upload errors)
+app.use((err, _req, res, _next) => {
+  if (!err) return res.status(500).json({ success: false, message: 'Server error' });
+  const status = err.code === 'LIMIT_FILE_SIZE' ? 413 : (err.status || 500);
+  const message =
+    err.code === 'LIMIT_FILE_SIZE'
+      ? 'Attachment file is too large (max 25 MB allowed)'
+      : err.message || 'Upload or request failed';
+  return res.status(status).json({ success: false, message });
+});
+
 const port = Number(process.env.PORT || 4000);
 const backgroundJobsEnabled = String(process.env.ENABLE_BACKGROUND_JOBS || '').toLowerCase() === 'true'
   && String(process.env.DISABLE_BACKGROUND_JOBS || '').toLowerCase() !== 'true';

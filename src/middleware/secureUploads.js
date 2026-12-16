@@ -19,12 +19,25 @@ function resolveUploadPath(requestPath, uploadsDir) {
 function createSecureUploadHandler(uploadsDir) {
   return async (req, res) => {
     const subPath = req.params[0] || '';
-    const filePath = resolveUploadPath(subPath, uploadsDir);
+    let filePath = resolveUploadPath(subPath, uploadsDir);
     if (!filePath) {
       return res.status(404).send('File not found');
     }
 
     const basename = path.basename(filePath);
+
+    // Fallback when attachment URL points to /uploads/claims/<file> while multer wrote to uploads/<file>
+    if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+      const rootFallback = path.resolve(uploadsDir, basename);
+      const root = path.resolve(uploadsDir);
+      if (
+        (rootFallback.startsWith(root + path.sep) || rootFallback === root) &&
+        fs.existsSync(rootFallback) &&
+        fs.statSync(rootFallback).isFile()
+      ) {
+        filePath = rootFallback;
+      }
+    }
 
     // If payslip file is missing on disk, auto-generate on-demand so user never gets a broken link
     if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {

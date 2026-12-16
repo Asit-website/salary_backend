@@ -16,6 +16,7 @@ const LABEL_MAP = {
   earlyOvertimePay: 'EARLY OT',
   fooding: 'FOODING',
   special_allowance: 'SPECIAL ALLOW.',
+  OT_PAYABLE_DAYS: 'OT PAYABLE DAYS',
   ot_payable_days: 'OT PAYABLE DAYS',
   holiday_wo_benefit: 'OT PAYABLE DAYS',
   travel_allowance: 'TRAVEL ALLOW.',

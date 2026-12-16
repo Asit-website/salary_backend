@@ -689,8 +689,7 @@ router.post('/expenses', upload.any(), async (req, res) => {
       itemsArray.forEach((item, index) => {
         const file = (req.files || []).find(f => f.fieldname === `attachment_${index}`);
         if (file) {
-          const rel = path.join('uploads', 'claims', file.filename).replace(/\\/g, '/');
-          item.attachmentUrl = `/${rel}`;
+          item.attachmentUrl = `/uploads/${file.filename}`;
         }
       });
       amt = itemsArray.reduce((sum, item) => sum + Number(item.amount || 0), 0);
@@ -704,8 +703,7 @@ router.post('/expenses', upload.any(), async (req, res) => {
       amt = Number(amount);
       const legacyFile = (req.files || []).find(f => f.fieldname === 'attachment');
       if (legacyFile) {
-        const rel = path.join('uploads', 'claims', legacyFile.filename).replace(/\\/g, '/');
-        attachmentUrl = `/${rel}`;
+        attachmentUrl = `/uploads/${legacyFile.filename}`;
       }
       itemsArray = [{
         amount: amt,
@@ -799,8 +797,7 @@ router.put('/expenses/:id', upload.any(), async (req, res) => {
       itemsArray.forEach((item, index) => {
         const file = (req.files || []).find(f => f.fieldname === `attachment_${index}`);
         if (file) {
-          const rel = path.join('uploads', 'claims', file.filename).replace(/\\/g, '/');
-          item.attachmentUrl = `/${rel}`;
+          item.attachmentUrl = `/uploads/${file.filename}`;
         }
       });
       amt = itemsArray.reduce((sum, item) => sum + Number(item.amount || 0), 0);
@@ -814,8 +811,7 @@ router.put('/expenses/:id', upload.any(), async (req, res) => {
       amt = Number(amount);
       const legacyFile = (req.files || []).find(f => f.fieldname === 'attachment');
       if (legacyFile) {
-        const rel = path.join('uploads', 'claims', legacyFile.filename).replace(/\\/g, '/');
-        attachmentUrl = `/${rel}`;
+        attachmentUrl = `/uploads/${legacyFile.filename}`;
       }
       itemsArray = [{
         amount: amt,

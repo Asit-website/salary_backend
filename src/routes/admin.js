@@ -9006,6 +9006,8 @@ router.post("/payroll/:cycleId/compute", async (req, res) => {
       weeklyOff = 0;
       holidays = 0;
       let woHolidayExtraDays = 0;
+      let woHolidayExtraDaysFromSetting = 0;
+      let woHolidayExtraDetails = [];
       let workedHolidayDays = 0;
       let workedWeeklyOffDays = 0;
       let multiplierBreakdown = [];
@@ -9105,17 +9107,15 @@ router.post("/payroll/:cycleId/compute", async (req, res) => {
             const meetsMinHours = minWorkHours <= 0 ? true : (workedHours >= minWorkHours || (attRec?.punchedInAt && !attRec?.punchedOutAt));
 
             if (extraObj.woHolidayAsExtraDay && meetsMinHours) {
-              if (isH) holidays += 1;
-              else weeklyOff += 1;
               present += 1;
               actualPresent += 1;
               woHolidayExtraDays += 1;
-              multiplierBreakdown.push({
+              woHolidayExtraDaysFromSetting += 1;
+              woHolidayExtraDetails.push({
                 date: key,
                 type: isH ? "Holiday" : "Weekly Off",
-                multiplier: "Extra Day",
+                workedHours: Number(workedHours.toFixed(2)),
                 addedUnits: 1,
-                baseUnits: 1, // Full day present
                 status: s,
               });
             } else if (extraObj.woHolidayAsOt) {
@@ -9174,17 +9174,17 @@ router.post("/payroll/:cycleId/compute", async (req, res) => {
             const meetsMinHours = minWorkHours <= 0 ? true : (workedHours >= minWorkHours || (attRec?.punchedInAt && !attRec?.punchedOutAt));
 
             if (extraObj.woHolidayAsExtraDay && meetsMinHours) {
-              if (isH) holidays += 1;
-              else weeklyOff += 1;
+              if (isH) holidays += 0.5;
+              else weeklyOff += 0.5;
               present += 0.5;
               actualPresent += 0.5;
               woHolidayExtraDays += 0.5;
-              multiplierBreakdown.push({
+              woHolidayExtraDaysFromSetting += 0.5;
+              woHolidayExtraDetails.push({
                 date: key,
                 type: isH ? "Holiday" : "Weekly Off",
-                multiplier: "Extra Day",
+                workedHours: Number(workedHours.toFixed(2)),
                 addedUnits: 0.5,
-                baseUnits: 0.5,
                 status: s,
               });
             } else if (extraObj.woHolidayAsOt) {
@@ -9308,38 +9308,42 @@ router.post("/payroll/:cycleId/compute", async (req, res) => {
       }
 
       // Proration by settingsPayableDays if active, else standard calendar month
+      // (When woHolidayAsExtraDay is active, worked WO/Holiday days are already only in present, not duplicated in weeklyOff/holidays)
       const payableUnitsGross =
         present + half * 0.5 + weeklyOff + holidays + paidLeave;
+      const basePayableUnitsGross = payableUnitsGross;
       const coercedSettings = coerceSalarySettings(salarySettings);
       const isFixedDaysMode = ['every_30', 'every_28', 'every_26'].includes(coercedSettings.payableDaysMode);
       const fixedCalcRule = coercedSettings.fixedDaysCalcRule || coercedSettings.thirtyDaysCalcRule || 'deduct_extra_days';
 
-      let computedPayableUnits = payableUnitsGross;
-      let extraHolidayWoBenefit = 0;
+      let computedPayableUnits = basePayableUnitsGross;
+      let extraHolidayWoBenefit =
+        woHolidayExtraDaysFromSetting > 0
+          ? Math.round(woHolidayExtraDaysFromSetting * dailySalary)
+          : 0;
 
       if (isFixedDaysMode) {
         if (fixedCalcRule === 'actual_earned_days') {
-          computedPayableUnits = payableUnitsGross;
+          computedPayableUnits = basePayableUnitsGross;
         } else if (fixedCalcRule === 'capped_30_benefit') {
-          if (payableUnitsGross <= daysForRate) {
+          if (basePayableUnitsGross <= daysForRate) {
             // Earned <= 30 (e.g. 29 earned days): Pay exact earned days without -1 deduction
-            computedPayableUnits = payableUnitsGross;
+            computedPayableUnits = basePayableUnitsGross;
           } else {
             // Earned > 30:
             // Extra benefit applies ONLY if staff was present/worked on Holiday or Weekly Off
-            const hasWorkedHolidayOrWo = (workedHolidayDays > 0 || workedWeeklyOffDays > 0 || (woHolidayExtraDays || 0) > 0);
-            if (hasWorkedHolidayOrWo) {
-              computedPayableUnits = daysForRate; // Base capped at exactly 30
-              const extraWorkedDays = (workedHolidayDays + workedWeeklyOffDays) > 0
-                ? (workedHolidayDays + workedWeeklyOffDays)
-                : (woHolidayExtraDays || 0);
-              extraHolidayWoBenefit = Math.round(extraWorkedDays * dailySalary);
-              if (extraWorkedDays > 0) {
-                woHolidayExtraDays = extraWorkedDays;
+            computedPayableUnits = daysForRate; // Base capped at exactly 30
+            if (woHolidayExtraDaysFromSetting === 0) {
+              const hasWorkedHolidayOrWo = (workedHolidayDays > 0 || workedWeeklyOffDays > 0 || (woHolidayExtraDays || 0) > 0);
+              if (hasWorkedHolidayOrWo) {
+                const extraWorkedDays = (workedHolidayDays + workedWeeklyOffDays) > 0
+                  ? (workedHolidayDays + workedWeeklyOffDays)
+                  : (woHolidayExtraDays || 0);
+                extraHolidayWoBenefit = Math.round(extraWorkedDays * dailySalary);
+                if (extraWorkedDays > 0) {
+                  woHolidayExtraDays = extraWorkedDays;
+                }
               }
-            } else {
-              // Normal staff who didn't work on holiday/WO: Exactly 30 days, no extra benefit
-              computedPayableUnits = daysForRate;
             }
           }
 
@@ -9349,10 +9353,10 @@ router.post("/payroll/:cycleId/compute", async (req, res) => {
           }
         } else {
           // Rule 1: Fixed Base Days (deduct extra calendar days)
-          computedPayableUnits = Math.max(0, payableUnitsGross - (daysInMonth - daysForRate));
+          computedPayableUnits = Math.max(0, basePayableUnitsGross - (daysInMonth - daysForRate));
         }
       } else {
-        computedPayableUnits = payableUnitsGross;
+        computedPayableUnits = basePayableUnitsGross;
       }
 
       const ratio =
@@ -10046,6 +10050,7 @@ router.post("/payroll/:cycleId/compute", async (req, res) => {
         weeklyOff,
         holidays,
         woHolidayExtraDays,
+        woHolidayExtraDetails,
         ratio,
         excludedWeeklyOffDates: Array.from(weekExclusions),
         sandwichExclusions: {
@@ -16549,8 +16554,7 @@ router.post(
         itemsArray.forEach((item, index) => {
           const file = (req.files || []).find(f => f.fieldname === `attachment_${index}`);
           if (file) {
-            const rel = path.join("uploads", "claims", file.filename).replace(/\\/g, "/");
-            item.attachmentUrl = `/${rel}`;
+            item.attachmentUrl = `/uploads/${file.filename}`;
           }
         });
         amt = itemsArray.reduce((sum, item) => sum + Number(item.amount || 0), 0);
@@ -16564,8 +16568,7 @@ router.post(
         amt = Number(amount);
         const legacyFile = (req.files || []).find(f => f.fieldname === "attachment");
         if (legacyFile) {
-          const rel = path.join("uploads", "claims", legacyFile.filename).replace(/\\/g, "/");
-          attachmentUrl = `/${rel}`;
+          attachmentUrl = `/uploads/${legacyFile.filename}`;
         }
         itemsArray = [{
           amount: amt,
@@ -16759,8 +16762,7 @@ router.put(
         itemsArray.forEach((item, index) => {
           const file = (req.files || []).find(f => f.fieldname === `attachment_${index}`);
           if (file) {
-            const rel = path.join("uploads", "claims", file.filename).replace(/\\/g, "/");
-            item.attachmentUrl = `/${rel}`;
+            item.attachmentUrl = `/uploads/${file.filename}`;
           }
         });
         amt = itemsArray.reduce((sum, item) => sum + Number(item.amount || 0), 0);
@@ -16774,8 +16776,7 @@ router.put(
         amt = Number(amount);
         const legacyFile = (req.files || []).find(f => f.fieldname === "attachment");
         if (legacyFile) {
-          const rel = path.join("uploads", "claims", legacyFile.filename).replace(/\\/g, "/");
-          attachmentUrl = `/${rel}`;
+          attachmentUrl = `/uploads/${legacyFile.filename}`;
         }
         itemsArray = [{
           amount: amt,
