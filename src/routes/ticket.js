@@ -56,31 +56,32 @@ router.get('/my', async (req, res) => {
                 {
                     model: User,
                     as: 'creator',
-                    attributes: ['id'],
+                    attributes: ['id', 'role', 'phone'],
                     include: [{ model: StaffProfile, as: 'profile', attributes: ['name'] }]
                 },
                 {
                     model: User,
                     as: 'assignee',
-                    attributes: ['id'],
+                    attributes: ['id', 'role', 'phone'],
                     include: [{ model: StaffProfile, as: 'profile', attributes: ['name'] }]
                 },
                 {
                     model: User,
                     as: 'assignedStaff',
-                    attributes: ['id'],
+                    attributes: ['id', 'role', 'phone'],
                     through: { attributes: [] },
                     include: [{ model: StaffProfile, as: 'profile', attributes: ['name'] }]
                 },
                 {
                     model: User,
                     as: 'updater',
+                    attributes: ['id', 'role', 'phone'],
                     include: [{ model: StaffProfile, as: 'profile', attributes: ['name'] }]
                 },
                 {
                     model: User,
                     as: 'closedBy',
-                    attributes: ['id'],
+                    attributes: ['id', 'role', 'phone'],
                     include: [{ model: StaffProfile, as: 'profile', attributes: ['name'] }]
                 }
             ],
@@ -267,22 +268,30 @@ router.patch('/:id', upload.single('attachment'), async (req, res) => {
     }
 });
 
-// Get staff list for allocation
+// Get staff list for allocation (includes self so users can self-assign tickets)
 router.get('/staff', async (req, res) => {
     try {
         const staff = await User.findAll({
             where: {
-                orgAccountId: req.tenantOrgAccountId,
-                id: { [Op.ne]: req.user.id } // Exclude self
+                orgAccountId: req.tenantOrgAccountId
             },
-            attributes: ['id'],
+            attributes: ['id', 'phone', 'role'],
             include: [{
                 model: StaffProfile,
                 as: 'profile',
                 attributes: ['name', 'department', 'designation']
             }]
         });
-        res.json(staff);
+        const formatted = staff
+            .map((member) => {
+                const plain = member.toJSON();
+                return {
+                    ...plain,
+                    isSelf: Number(plain.id) === Number(req.user.id)
+                };
+            })
+            .sort((a, b) => Number(b.isSelf) - Number(a.isSelf));
+        res.json(formatted);
     } catch (error) {
         res.status(500).json({ message: error.message });
     }

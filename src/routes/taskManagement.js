@@ -710,13 +710,14 @@ router.get('/tickets', async (req, res) => {
         const where = { orgAccountId: req.tenantOrgAccountId };
         // Tickets can be raised BY or TO the staff. Observers usually manage assigned staff's work.
         if (allowedIds) {
+            const visibleIds = [...new Set([...allowedIds, req.user.id])];
             const assignedRows = await TicketAssignee.findAll({
-                where: { userId: { [Op.in]: allowedIds } },
+                where: { userId: { [Op.in]: visibleIds } },
                 attributes: ['ticketId']
             });
             where[Op.or] = [
-                { allocatedTo: allowedIds },
-                { allocatedBy: allowedIds },
+                { allocatedTo: visibleIds },
+                { allocatedBy: visibleIds },
                 { id: { [Op.in]: assignedRows.map(row => row.ticketId) } }
             ];
         } else if (Array.isArray(allowedIds)) return res.json({ success: true, tickets: [] });
@@ -727,32 +728,32 @@ router.get('/tickets', async (req, res) => {
                 {
                     model: User,
                     as: 'creator',
-                    attributes: ['id'],
+                    attributes: ['id', 'role', 'phone'],
                     include: [{ model: StaffProfile, as: 'profile', attributes: ['name'] }]
                 },
                 {
                     model: User,
                     as: 'assignee',
-                    attributes: ['id'],
+                    attributes: ['id', 'role', 'phone'],
                     include: [{ model: StaffProfile, as: 'profile', attributes: ['name'] }]
                 },
                 {
                     model: User,
                     as: 'assignedStaff',
-                    attributes: ['id'],
+                    attributes: ['id', 'role', 'phone'],
                     through: { attributes: [] },
                     include: [{ model: StaffProfile, as: 'profile', attributes: ['name'] }]
                 },
                 {
                     model: User,
                     as: 'updater',
-                    attributes: ['id'],
+                    attributes: ['id', 'role', 'phone'],
                     include: [{ model: StaffProfile, as: 'profile', attributes: ['name'] }]
                 },
                 {
                     model: User,
                     as: 'closedBy',
-                    attributes: ['id'],
+                    attributes: ['id', 'role', 'phone'],
                     include: [{ model: StaffProfile, as: 'profile', attributes: ['name'] }]
                 },
                 {
@@ -762,7 +763,7 @@ router.get('/tickets', async (req, res) => {
                     include: [{
                         model: User,
                         as: 'updater',
-                        attributes: ['id'],
+                        attributes: ['id', 'role', 'phone'],
                         include: [{ model: StaffProfile, as: 'profile', attributes: ['name'] }]
                     }]
                 }
